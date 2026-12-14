@@ -12,7 +12,7 @@ require (
 	github.com/riverqueue/river/rivertype v0.51.2
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/gjson v1.21.0
+	github.com/tidwall/gjson v1.21.3
 	golang.org/x/crypto v0.59.0
 )
 
@@ -22,7 +22,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.4 // indirect
 	github.com/lib/pq v1.12.3 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
-	github.com/tidwall/pretty v1.3.0 // indirect
+	github.com/tidwall/pretty v1.3.1 // indirect
 	github.com/tidwall/sjson v1.2.11 // indirect
 	go.uber.org/goleak v1.3.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
