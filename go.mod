@@ -3,7 +3,7 @@ module github.com/divyam234/riverpro
 go 1.26.0
 
 require (
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	github.com/riverqueue/river v0.51.3
 	github.com/riverqueue/river/riverdriver v0.51.3
 	github.com/riverqueue/river/riverdriver/riverdatabasesql v0.51.3
