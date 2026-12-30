@@ -65,9 +65,11 @@ type ProDriver[TTx any] interface {
 type ProExecutor interface {
 	riverdriver.Executor
 	BeginPro(ctx context.Context) (ProExecutorTx, error)
+	JobDeadLetterAutocomplete(ctx context.Context, params *JobDeadLetterAutocompleteParams) ([]string, error)
 	JobDeadLetterDeleteByID(ctx context.Context, params *JobDeadLetterDeleteByIDParams) (*rivertype.JobRow, error)
 	JobDeadLetterGetAll(ctx context.Context, params *JobDeadLetterGetAllParams) ([]*rivertype.JobRow, error)
 	JobDeadLetterGetByID(ctx context.Context, params *JobDeadLetterGetByIDParams) (*rivertype.JobRow, error)
+	JobDeadLetterList(ctx context.Context, params *JobDeadLetterListParams) ([]*rivertype.JobRow, error)
 	JobDeadLetterMoveByID(ctx context.Context, params *JobDeadLetterMoveByIDParams) (*rivertype.JobRow, error)
 	JobDeadLetterMoveDiscarded(ctx context.Context, params *JobDeadLetterMoveDiscardedParams) ([]*rivertype.JobRow, error)
 	JobDeleteByIDMany(ctx context.Context, params *JobDeleteByIDManyParams) ([]*rivertype.JobRow, error)
@@ -100,6 +102,9 @@ type ProExecutor interface {
 	ProducerListByQueue(ctx context.Context, params *ProducerListByQueueParams) ([]*ProducerListByQueueResult, error)
 	ProducerUpdate(ctx context.Context, params *ProducerUpdateParams) (*Producer, error)
 	SequenceAppendMany(ctx context.Context, params *SequenceAppendManyParams) (int, error)
+	SequenceCountPending(ctx context.Context, params *SequenceCountPendingParams) (*SequenceCountPendingResult, error)
+	SequenceInspect(ctx context.Context, params *SequenceInspectParams) (*SequenceInspectResult, error)
+	SequenceJobList(ctx context.Context, params *SequenceJobListParams) (*SequenceJobListResult, error)
 	SequenceList(ctx context.Context, params *SequenceListParams) ([]*Sequence, error)
 	SequencePromote(ctx context.Context, params *SequencePromoteParams) (*SequencePromoteResult, error)
 	SequencePromoteFromTable(ctx context.Context, params *SequencePromoteFromTableParams) (*SequencePromoteFromTableResult, error)
@@ -181,6 +186,15 @@ type DeadlockError struct {
 	Err error
 }
 
+// JobDeadLetterAutocompleteParams
+type JobDeadLetterAutocompleteParams struct {
+	Exclude []string
+	Facet   string
+	Match   string
+	Max     int
+	Schema  string
+}
+
 // JobDeadLetterDeleteByIDParams
 type JobDeadLetterDeleteByIDParams struct {
 	ID     int64
@@ -196,6 +210,18 @@ type JobDeadLetterGetAllParams struct {
 type JobDeadLetterGetByIDParams struct {
 	ID     int64
 	Schema string
+}
+
+// JobDeadLetterListParams
+type JobDeadLetterListParams struct {
+	AfterID    *int64
+	IDs        []int64
+	Kinds      []string
+	Max        int
+	Priorities []int16
+	Queues     []string
+	Schema     string
+	Tags       []string
 }
 
 // JobDeadLetterMoveByIDParams
@@ -560,6 +586,58 @@ type Sequence struct {
 type SequenceAppendManyParams struct {
 	Schema  string
 	SeqKeys []string
+}
+
+// SequenceCountPendingParams
+type SequenceCountPendingParams struct {
+	Key    string
+	Max    int
+	Schema string
+}
+
+// SequenceCountPendingResult
+type SequenceCountPendingResult struct {
+	Count   int
+	HasMore bool
+}
+
+// SequenceJobRef
+type SequenceJobRef struct {
+	ID          int64
+	Kind        string
+	Queue       string
+	ScheduledAt time.Time
+	State       rivertype.JobState
+}
+
+// SequenceInspectParams
+type SequenceInspectParams struct {
+	Key    string
+	Schema string
+}
+
+// SequenceInspectResult
+type SequenceInspectResult struct {
+	Blockers []*SequenceJobRef
+	HaltedBy *SequenceJobRef
+	Head     *SequenceJobRef
+	Key      string
+}
+
+// SequenceJobListParams
+type SequenceJobListParams struct {
+	AfterID  *int64
+	BeforeID *int64
+	Key      string
+	Max      int
+	Schema   string
+}
+
+// SequenceJobListResult
+type SequenceJobListResult struct {
+	HasEarlier bool
+	HasLater   bool
+	Jobs       []*rivertype.JobRow
 }
 
 // SequenceListParams
@@ -1957,8 +2035,14 @@ func (e *Executor) JobGetAvailableLimited(ctx context.Context, params *JobGetAva
 	if base.Now != nil {
 		now = *base.Now
 	}
-	partitionExpr := jobConcurrencyPartitionKeySQL("j", params.PartitionByKind, params.PartitionByArgs)
-	runningPartitionExpr := jobConcurrencyPartitionKeySQL("r", params.PartitionByKind, params.PartitionByArgs)
+	partitionExpr, err := jobConcurrencyPartitionKeySQL("j", params.PartitionByKind, params.PartitionByArgs)
+	if err != nil {
+		return nil, err
+	}
+	runningPartitionExpr, err := jobConcurrencyPartitionKeySQL("r", params.PartitionByKind, params.PartitionByArgs)
+	if err != nil {
+		return nil, err
+	}
 	schema := base.Schema
 	jobTable := qt(schema, "river_job")
 	jobState := qt(schema, "river_job_state")
@@ -2189,7 +2273,55 @@ func (e *Executor) JobRescueManyWithInactiveProducer(ctx context.Context, params
 	`, qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_producer")), params.ID, params.Error, params.FinalizedAt, params.ScheduledAt, params.State, params.StuckHorizon, params.ProducerStaleHorizon, params.InactiveProducerOnly)
 }
 
-func jobConcurrencyPartitionKeySQL(alias string, byKind bool, byArgs []string) string {
+// ParsePartitionArgPath parses a concurrency partition argument path using dot
+// notation for nested JSON object fields. Literal dots and backslashes may be
+// escaped with a leading backslash (e.g. `customer\.id` or `a\\b`).
+func ParsePartitionArgPath(expr string) ([]string, error) {
+	if expr == "" {
+		return nil, errors.New("riverpro driver: partition argument path must not be empty")
+	}
+	segments := make([]string, 0, 2)
+	var current strings.Builder
+	escaped := false
+	for _, r := range expr {
+		if escaped {
+			if r == '.' || r == '\\' {
+				current.WriteRune(r)
+			} else {
+				current.WriteByte('\\')
+				current.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '.':
+			if current.Len() == 0 {
+				return nil, fmt.Errorf("riverpro driver: invalid partition argument path %q: empty segment", expr)
+			}
+			segments = append(segments, current.String())
+			current.Reset()
+		default:
+			current.WriteRune(r)
+		}
+	}
+	if escaped {
+		return nil, fmt.Errorf("riverpro driver: invalid partition argument path %q: trailing backslash", expr)
+	}
+	if current.Len() == 0 {
+		return nil, fmt.Errorf("riverpro driver: invalid partition argument path %q: empty segment", expr)
+	}
+	segments = append(segments, current.String())
+	return segments, nil
+}
+
+func quoteLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func jobConcurrencyPartitionKeySQL(alias string, byKind bool, byArgs []string) (string, error) {
 	parts := make([]string, 0, 2)
 	if byKind {
 		parts = append(parts, fmt.Sprintf("'kind=' || %s.kind", alias))
@@ -2198,13 +2330,35 @@ func jobConcurrencyPartitionKeySQL(alias string, byKind bool, byArgs []string) s
 		if len(byArgs) == 0 {
 			parts = append(parts, fmt.Sprintf("'args=' || %s.args::text", alias))
 		} else {
-			parts = append(parts, fmt.Sprintf("'args=' || coalesce((SELECT jsonb_object_agg(arg_key, %s.args -> arg_key ORDER BY arg_key)::text FROM unnest($6::text[]) AS arg_key), '{}'::text)", alias))
+			sorted := append([]string(nil), byArgs...)
+			sort.Strings(sorted)
+			exprParts := make([]string, 0, len(sorted))
+			for i, rawKey := range sorted {
+				segments, err := ParsePartitionArgPath(rawKey)
+				if err != nil {
+					return "", err
+				}
+				quotedSegs := make([]string, len(segments))
+				for j, seg := range segments {
+					quotedSegs[j] = quoteLiteral(seg)
+				}
+				keyJSON, err := json.Marshal(rawKey)
+				if err != nil {
+					return "", err
+				}
+				prefix := string(keyJSON) + ": "
+				if i > 0 {
+					prefix = ", " + prefix
+				}
+				exprParts = append(exprParts, fmt.Sprintf("%s || coalesce((%s.args #> ARRAY[%s]::text[])::text, 'null')", quoteLiteral(prefix), alias, strings.Join(quotedSegs, ", ")))
+			}
+			parts = append(parts, "'args={' || "+strings.Join(exprParts, " || ")+" || '}'")
 		}
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("'queue=' || %s.queue", alias)
+		return fmt.Sprintf("'queue=' || %s.queue", alias), nil
 	}
-	return "concat(" + strings.Join(parts, ", '|', ") + ")"
+	return "concat(" + strings.Join(parts, ", '|', ") + ")", nil
 }
 
 func jobRowJSONObjectSQL(alias string) string {
@@ -2247,6 +2401,113 @@ func (e *Executor) TimeNow(ctx context.Context, params *TimeNowParams) (time.Tim
 		return *params.Now, nil
 	}
 	return nowUTC(), nil
+}
+
+func asciiLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func (e *Executor) JobDeadLetterAutocomplete(ctx context.Context, params *JobDeadLetterAutocompleteParams) ([]string, error) {
+	if params == nil {
+		return nil, errors.New("riverpro driver: nil params")
+	}
+	if !dbAvailable(e) {
+		return nil, errors.New("riverpro driver: nil executor")
+	}
+	var col string
+	switch params.Facet {
+	case "kind":
+		col = "kind"
+	case "queue":
+		col = "queue"
+	default:
+		return nil, fmt.Errorf("riverpro driver: invalid dead letter autocomplete facet %q", params.Facet)
+	}
+	maxCount := limitDefault(params.Max, 20)
+	if maxCount < 1 || maxCount > 100 {
+		return nil, fmt.Errorf("riverpro driver: autocomplete Max must be between 1 and 100, got %d", params.Max)
+	}
+	if len(params.Exclude) > 100 {
+		return nil, fmt.Errorf("riverpro driver: autocomplete Exclude must have at most 100 entries, got %d", len(params.Exclude))
+	}
+	var exclude []string
+	if len(params.Exclude) > 0 {
+		exclude = params.Exclude
+	}
+	foldedMatch := asciiLower(params.Match)
+	return scanJSON[[]string](ctx, e.Executor, fmt.Sprintf(`
+		SELECT coalesce(json_agg(s.val ORDER BY s.folded COLLATE "C" ASC, s.val COLLATE "C" ASC), '[]'::json)
+		FROM (
+			SELECT d.val, d.folded
+			FROM (
+				SELECT DISTINCT dl.%[1]s AS val,
+				       translate(dl.%[1]s, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') AS folded
+				FROM %[2]s AS dl
+				WHERE starts_with(translate(dl.%[1]s, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), $1::text)
+				  AND NOT (dl.%[1]s = ANY(coalesce($2::text[], ARRAY[]::text[])))
+			) d
+			ORDER BY d.folded COLLATE "C" ASC, d.val COLLATE "C" ASC
+			LIMIT $3
+		) s
+	`, col, qt(params.Schema, "river_job_dead_letter")), foldedMatch, exclude, maxCount)
+}
+
+func (e *Executor) JobDeadLetterList(ctx context.Context, params *JobDeadLetterListParams) ([]*rivertype.JobRow, error) {
+	if !dbAvailable(e) {
+		return nil, errors.New("riverpro driver: nil executor")
+	}
+	schema := ""
+	maxCount := 100
+	var afterID *int64
+	var ids []int64
+	var kinds []string
+	var priorities []int16
+	var queues []string
+	var tags []string
+	if params != nil {
+		schema = params.Schema
+		maxCount = limitDefault(params.Max, 100)
+		afterID = params.AfterID
+		if len(params.IDs) > 0 {
+			ids = params.IDs
+		}
+		if len(params.Kinds) > 0 {
+			kinds = params.Kinds
+		}
+		if len(params.Priorities) > 0 {
+			priorities = params.Priorities
+		}
+		if len(params.Queues) > 0 {
+			queues = params.Queues
+		}
+		if len(params.Tags) > 0 {
+			tags = params.Tags
+		}
+	}
+	return scanJSON[[]*rivertype.JobRow](ctx, e.Executor, fmt.Sprintf(`
+		SELECT coalesce(json_agg(%[1]s ORDER BY dl.id DESC), '[]'::json)
+		FROM (
+			SELECT *
+			FROM %[2]s AS dl
+			WHERE ($1::bigint IS NULL OR dl.id < $1)
+			  AND (coalesce(cardinality($2::bigint[]), 0) = 0 OR dl.id = ANY($2::bigint[]))
+			  AND (coalesce(cardinality($3::text[]), 0) = 0 OR dl.kind = ANY($3::text[]))
+			  AND (coalesce(cardinality($4::smallint[]), 0) = 0 OR dl.priority = ANY($4::smallint[]))
+			  AND (coalesce(cardinality($5::text[]), 0) = 0 OR dl.queue = ANY($5::text[]))
+			  AND (coalesce(cardinality($6::varchar[]), 0) = 0 OR dl.tags && $6::varchar[])
+			ORDER BY dl.id DESC
+			LIMIT $7
+		) AS dl
+	`, jobRowJSONObjectSQL("dl"), qt(schema, "river_job_dead_letter")), afterID, ids, kinds, priorities, queues, tags, maxCount)
 }
 
 func (e *Executor) JobDeadLetterDeleteByID(ctx context.Context, params *JobDeadLetterDeleteByIDParams) (*rivertype.JobRow, error) {
@@ -2848,20 +3109,28 @@ func (e *Executor) PeriodicJobKeepAliveAndReap(ctx context.Context, params *Peri
 		now = *params.Now
 	}
 	if dbAvailable(e) {
-		if len(params.ID) > 0 {
-			if err := e.Executor.Exec(ctx, fmt.Sprintf(`UPDATE %s SET updated_at = $1 WHERE id = ANY($2::text[])`, qt(schema, "river_periodic_job")), now, params.ID); err != nil {
+		ids := params.ID
+		if ids == nil {
+			ids = []string{}
+		}
+		if len(ids) > 0 {
+			if err := e.Executor.Exec(ctx, fmt.Sprintf(`UPDATE %s SET updated_at = $1 WHERE id = ANY($2::text[])`, qt(schema, "river_periodic_job")), now, ids); err != nil {
 				return nil, err
 			}
+		}
+		if params.StaleUpdatedAtHorizon.IsZero() {
+			return []*PeriodicJob{}, nil
 		}
 		return scanJSON[[]*PeriodicJob](ctx, e.Executor, fmt.Sprintf(`
 			WITH deleted AS (
 				DELETE FROM %s
-				WHERE NOT (id = ANY($1::text[])) AND ($2::timestamptz IS NOT NULL AND updated_at < $2)
+				WHERE NOT (id = ANY(coalesce($1::text[], ARRAY[]::text[])))
+				  AND updated_at < $2
 				RETURNING %s
 			)
 			SELECT coalesce(json_agg(%s ORDER BY id), '[]'::json)
 			FROM deleted
-		`, qt(schema, "river_periodic_job"), periodicJobSelectColumns, periodicJobJSONBuildObject), params.ID, params.StaleUpdatedAtHorizon)
+		`, qt(schema, "river_periodic_job"), periodicJobSelectColumns, periodicJobJSONBuildObject), ids, params.StaleUpdatedAtHorizon)
 	}
 	compat.Lock()
 	defer compat.Unlock()
@@ -3204,12 +3473,22 @@ func (e *Executor) ProducerGetByID(ctx context.Context, params *ProducerGetByIDP
 	return nil, rivertype.ErrNotFound
 }
 func (e *Executor) QueueGetMetadataForInsert(ctx context.Context, params *QueueGetMetadataForInsertParams) ([]*QueueGetMetadataForInsertResult, error) {
-	_ = ctx
-	out := []*QueueGetMetadataForInsertResult{}
-	if params != nil {
-		for _, n := range params.Names {
-			out = append(out, &QueueGetMetadataForInsertResult{Name: n, Concurrency: []byte(`{}`)})
-		}
+	if params == nil || len(params.Names) == 0 {
+		return []*QueueGetMetadataForInsertResult{}, nil
+	}
+	if dbAvailable(e) {
+		return scanJSON[[]*QueueGetMetadataForInsertResult](ctx, e.Executor, fmt.Sprintf(`
+			SELECT coalesce(json_agg(json_build_object(
+				'Name', name,
+				'Concurrency', encode(convert_to(coalesce(metadata->'concurrency', '{}'::jsonb)::text, 'UTF8'), 'base64')
+			) ORDER BY name), '[]'::json)
+			FROM %s
+			WHERE name = ANY($1::text[])
+		`, qt(params.Schema, "river_queue")), params.Names)
+	}
+	out := make([]*QueueGetMetadataForInsertResult, 0, len(params.Names))
+	for _, n := range params.Names {
+		out = append(out, &QueueGetMetadataForInsertResult{Name: n, Concurrency: []byte(`{}`)})
 	}
 	return out, nil
 }
@@ -3332,6 +3611,18 @@ func normalizeScannedTimes(v any) {
 		x.CreatedAt = normalizeTimeUTC(x.CreatedAt)
 		x.UpdatedAt = normalizeTimeUTC(x.UpdatedAt)
 		normalizeTimePtrUTC(&x.PausedAt)
+	case *SequenceJobRef:
+		if x != nil {
+			x.ScheduledAt = normalizeTimeUTC(x.ScheduledAt)
+		}
+	case *SequenceInspectResult:
+		if x != nil {
+			normalizeScannedTimes(x.Head)
+			normalizeScannedTimes(x.HaltedBy)
+			for _, b := range x.Blockers {
+				normalizeScannedTimes(b)
+			}
+		}
 	case []*ProducerListByQueueResult:
 		for _, it := range x {
 			if it != nil && it.Producer != nil {
@@ -3533,6 +3824,205 @@ func (e *Executor) SequenceList(ctx context.Context, params *SequenceListParams)
 	}
 	return out, nil
 }
+func (e *Executor) SequenceCountPending(ctx context.Context, params *SequenceCountPendingParams) (*SequenceCountPendingResult, error) {
+	if params == nil || params.Key == "" {
+		return nil, errors.New("riverpro driver: sequence key is required")
+	}
+	if !dbAvailable(e) {
+		return nil, errors.New("riverpro driver: nil executor")
+	}
+	maxCount := limitDefault(params.Max, 1000)
+	if maxCount < 1 || maxCount > 10000 {
+		return nil, fmt.Errorf("riverpro driver: Max must be between 1 and 10000, got %d", params.Max)
+	}
+	count, err := scanJSON[int](ctx, e.Executor, fmt.Sprintf(`
+		SELECT to_json(count(*)::int)
+		FROM (
+			SELECT 1
+			FROM %s
+			WHERE state = 'pending'::%s
+			  AND metadata->>'riverpro_sequence_key' = $1
+			LIMIT $2
+		) s
+	`, qt(params.Schema, "river_job"), qt(params.Schema, "river_job_state")), params.Key, maxCount+1)
+	if err != nil {
+		return nil, err
+	}
+	if count > maxCount {
+		return &SequenceCountPendingResult{Count: maxCount, HasMore: true}, nil
+	}
+	return &SequenceCountPendingResult{Count: count, HasMore: false}, nil
+}
+
+func (e *Executor) SequenceInspect(ctx context.Context, params *SequenceInspectParams) (*SequenceInspectResult, error) {
+	if params == nil || params.Key == "" {
+		return nil, errors.New("riverpro driver: sequence key is required")
+	}
+	if !dbAvailable(e) {
+		return nil, errors.New("riverpro driver: nil executor")
+	}
+	jobTable := qt(params.Schema, "river_job")
+	jobState := qt(params.Schema, "river_job_state")
+	return scanJSON[*SequenceInspectResult](ctx, e.Executor, fmt.Sprintf(`
+		WITH head_job AS MATERIALIZED (
+			SELECT id, kind, queue, scheduled_at, state
+			FROM %[1]s
+			WHERE metadata->>'riverpro_sequence_key' = $1
+			  AND state = 'pending'::%[2]s
+			ORDER BY id ASC
+			LIMIT 1
+		), active_blockers AS (
+			SELECT DISTINCT ON (j.state) j.id, j.kind, j.queue, j.scheduled_at, j.state
+			FROM %[1]s AS j
+			WHERE j.metadata->>'riverpro_sequence_key' = $1
+			  AND j.state IN ('available', 'retryable', 'running', 'scheduled')
+			ORDER BY j.state, j.id ASC
+		), halted_cancelled AS (
+			SELECT j.id, j.kind, j.queue, j.scheduled_at, j.state
+			FROM %[1]s AS j, head_job AS h
+			WHERE j.metadata->>'riverpro_sequence_key' = $1
+			  AND j.state = 'cancelled'::%[2]s
+			  AND j.id < h.id
+			  AND coalesce(j.metadata->>'riverpro_sequence_continue_on_cancelled', 'false') <> 'true'
+			ORDER BY j.id ASC
+			LIMIT 1
+		), halted_discarded AS (
+			SELECT j.id, j.kind, j.queue, j.scheduled_at, j.state
+			FROM %[1]s AS j, head_job AS h
+			WHERE j.metadata->>'riverpro_sequence_key' = $1
+			  AND j.state = 'discarded'::%[2]s
+			  AND j.id < h.id
+			  AND coalesce(j.metadata->>'riverpro_sequence_continue_on_discarded', 'false') <> 'true'
+			ORDER BY j.id ASC
+			LIMIT 1
+		), all_blockers AS MATERIALIZED (
+			SELECT * FROM active_blockers
+			UNION ALL
+			SELECT * FROM halted_cancelled
+			UNION ALL
+			SELECT * FROM halted_discarded
+		), first_halt AS (
+			SELECT id, kind, queue, scheduled_at, state
+			FROM all_blockers
+			WHERE state IN ('cancelled', 'discarded')
+			ORDER BY id ASC
+			LIMIT 1
+		)
+		SELECT json_build_object(
+			'Key', $1::text,
+			'Head', (SELECT json_build_object('ID', id, 'Kind', kind, 'Queue', queue, 'ScheduledAt', scheduled_at, 'State', state) FROM head_job),
+			'Blockers', coalesce((SELECT json_agg(json_build_object('ID', id, 'Kind', kind, 'Queue', queue, 'ScheduledAt', scheduled_at, 'State', state) ORDER BY id ASC) FROM all_blockers), '[]'::json),
+			'HaltedBy', (SELECT json_build_object('ID', id, 'Kind', kind, 'Queue', queue, 'ScheduledAt', scheduled_at, 'State', state) FROM first_halt)
+		)
+	`, jobTable, jobState), params.Key)
+}
+
+func (e *Executor) SequenceJobList(ctx context.Context, params *SequenceJobListParams) (*SequenceJobListResult, error) {
+	if params == nil || params.Key == "" {
+		return nil, errors.New("riverpro driver: sequence key is required")
+	}
+	if params.AfterID != nil && params.BeforeID != nil {
+		return nil, errors.New("riverpro driver: AfterID and BeforeID cannot both be set")
+	}
+	if !dbAvailable(e) {
+		return nil, errors.New("riverpro driver: nil executor")
+	}
+	maxCount := limitDefault(params.Max, 100)
+	if maxCount < 1 || maxCount > 1000 {
+		return nil, fmt.Errorf("riverpro driver: Max must be between 1 and 1000, got %d", params.Max)
+	}
+	jobTable := qt(params.Schema, "river_job")
+	res := &SequenceJobListResult{}
+	if params.BeforeID == nil {
+		jobs, err := scanJSON[[]*rivertype.JobRow](ctx, e.Executor, fmt.Sprintf(`
+			SELECT coalesce(json_agg(%[1]s ORDER BY j.id ASC), '[]'::json)
+			FROM (
+				SELECT *
+				FROM %[2]s AS j
+				WHERE j.metadata->>'riverpro_sequence_key' = $1
+				  AND ($2::bigint IS NULL OR j.id > $2)
+				ORDER BY j.id ASC
+				LIMIT $3
+			) AS j
+		`, jobRowJSONObjectSQL("j"), jobTable), params.Key, params.AfterID, maxCount+1)
+		if err != nil {
+			return nil, err
+		}
+		if len(jobs) > maxCount {
+			res.HasLater = true
+			jobs = jobs[:maxCount]
+		}
+		res.Jobs = jobs
+		if len(jobs) > 0 {
+			res.HasEarlier, err = scanJSON[bool](ctx, e.Executor, fmt.Sprintf(`
+				SELECT to_json(EXISTS (
+					SELECT 1 FROM %s
+					WHERE metadata->>'riverpro_sequence_key' = $1 AND id < $2
+				))
+			`, jobTable), params.Key, jobs[0].ID)
+			if err != nil {
+				return nil, err
+			}
+		} else if params.AfterID != nil {
+			res.HasEarlier, err = scanJSON[bool](ctx, e.Executor, fmt.Sprintf(`
+				SELECT to_json(EXISTS (
+					SELECT 1 FROM %s
+					WHERE metadata->>'riverpro_sequence_key' = $1 AND id <= $2
+				))
+			`, jobTable), params.Key, *params.AfterID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return res, nil
+	}
+
+	jobs, err := scanJSON[[]*rivertype.JobRow](ctx, e.Executor, fmt.Sprintf(`
+		SELECT coalesce(json_agg(%[1]s ORDER BY j.id DESC), '[]'::json)
+		FROM (
+			SELECT *
+			FROM %[2]s AS j
+			WHERE j.metadata->>'riverpro_sequence_key' = $1
+			  AND j.id < $2
+			ORDER BY j.id DESC
+			LIMIT $3
+		) AS j
+	`, jobRowJSONObjectSQL("j"), jobTable), params.Key, *params.BeforeID, maxCount+1)
+	if err != nil {
+		return nil, err
+	}
+	if len(jobs) > maxCount {
+		res.HasEarlier = true
+		jobs = jobs[:maxCount]
+	}
+	for i, j := 0, len(jobs)-1; i < j; i, j = i+1, j-1 {
+		jobs[i], jobs[j] = jobs[j], jobs[i]
+	}
+	res.Jobs = jobs
+	if len(jobs) > 0 {
+		res.HasLater, err = scanJSON[bool](ctx, e.Executor, fmt.Sprintf(`
+			SELECT to_json(EXISTS (
+				SELECT 1 FROM %s
+				WHERE metadata->>'riverpro_sequence_key' = $1 AND id > $2
+			))
+		`, jobTable), params.Key, jobs[len(jobs)-1].ID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		res.HasLater, err = scanJSON[bool](ctx, e.Executor, fmt.Sprintf(`
+			SELECT to_json(EXISTS (
+				SELECT 1 FROM %s
+				WHERE metadata->>'riverpro_sequence_key' = $1 AND id >= $2
+			))
+		`, jobTable), params.Key, *params.BeforeID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
 func (e *Executor) SequencePromote(ctx context.Context, params *SequencePromoteParams) (*SequencePromoteResult, error) {
 	res := &SequencePromoteResult{}
 	if params == nil || len(params.Keys) == 0 {
@@ -3547,31 +4037,53 @@ func (e *Executor) SequencePromote(ctx context.Context, params *SequencePromoteP
 		return scanJSON[*SequencePromoteResult](ctx, e.Executor, fmt.Sprintf(`
 			WITH requested AS MATERIALIZED (
 				SELECT DISTINCT key FROM unnest($1::text[]) AS key
+			), head_jobs AS MATERIALIZED (
+				SELECT r.key, head.id AS head_id
+				FROM requested AS r
+				LEFT JOIN LATERAL (
+					SELECT j.id FROM %[3]s AS j
+					WHERE j.state = 'pending'::%[4]s AND j.metadata->>'riverpro_sequence_key' = r.key
+					ORDER BY j.id ASC
+					LIMIT 1
+				) AS head ON true
 			), present AS MATERIALIZED (
 				SELECT r.key, min(inbox.id) AS inbox_id
 				FROM requested AS r
-				JOIN %s AS s USING (key)
-				JOIN %s AS inbox USING (key)
+				JOIN %[1]s AS s USING (key)
+				JOIN %[2]s AS inbox USING (key)
+				JOIN head_jobs AS h ON h.key = r.key
 				WHERE NOT EXISTS (
-					SELECT 1 FROM %s AS active
+					SELECT 1 FROM %[3]s AS active
 					WHERE active.metadata->>'riverpro_sequence_key' = r.key
 					  AND active.state IN ('available', 'retryable', 'running', 'scheduled')
 				)
+				AND (
+					h.head_id IS NULL OR NOT EXISTS (
+						SELECT 1 FROM %[3]s AS b
+						WHERE b.metadata->>'riverpro_sequence_key' = r.key
+						  AND b.id < h.head_id
+						  AND (
+							(b.state = 'cancelled' AND coalesce(b.metadata->>'riverpro_sequence_continue_on_cancelled', 'false') <> 'true')
+							OR
+							(b.state = 'discarded' AND coalesce(b.metadata->>'riverpro_sequence_continue_on_discarded', 'false') <> 'true')
+						  )
+					)
+				)
 				GROUP BY r.key
 			), consumed AS (
-				DELETE FROM %s AS inbox USING present AS p WHERE inbox.id = p.inbox_id RETURNING inbox.key
+				DELETE FROM %[2]s AS inbox USING present AS p WHERE inbox.id = p.inbox_id RETURNING inbox.key
 			), next_jobs AS MATERIALIZED (
 				SELECT p.key, candidate.id
 				FROM consumed AS p
 				LEFT JOIN LATERAL (
-					SELECT j.id FROM %s AS j
-					WHERE j.state = 'pending'::%s AND j.metadata->>'riverpro_sequence_key' = p.key
+					SELECT j.id FROM %[3]s AS j
+					WHERE j.state = 'pending'::%[4]s AND j.metadata->>'riverpro_sequence_key' = p.key
 					ORDER BY j.id
 					LIMIT 1 FOR UPDATE SKIP LOCKED
 				) AS candidate ON true
 			), promoted AS (
-				UPDATE %s AS j
-				SET state = CASE WHEN j.scheduled_at <= $2 THEN 'available'::%s ELSE 'scheduled'::%s END
+				UPDATE %[3]s AS j
+				SET state = CASE WHEN j.scheduled_at <= $2 THEN 'available'::%[4]s ELSE 'scheduled'::%[4]s END
 				FROM next_jobs AS n WHERE j.id = n.id
 				RETURNING j.id
 			)
@@ -3580,7 +4092,7 @@ func (e *Executor) SequencePromote(ctx context.Context, params *SequencePromoteP
 				'SkippedKeys', coalesce((SELECT json_agg(r.key ORDER BY r.key) FROM requested AS r LEFT JOIN present AS p USING (key) WHERE p.key IS NULL), '[]'::json)
 			)
 			FROM (SELECT count(*) FROM promoted) AS promoted_count
-		`, qt(schema, "river_job_sequence"), qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_job_state")), params.Keys, now)
+		`, qt(schema, "river_job_sequence"), qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_state")), params.Keys, now)
 	}
 	res.PromotedKeys = append(res.PromotedKeys, params.Keys...)
 	return res, nil
@@ -3598,42 +4110,65 @@ func (e *Executor) SequencePromoteFromTable(ctx context.Context, params *Sequenc
 		}
 		schema := params.Schema
 		return scanJSON[*SequencePromoteFromTableResult](ctx, e.Executor, fmt.Sprintf(`
-			WITH eligible_keys AS MATERIALIZED (
-				SELECT DISTINCT inbox.key
-				FROM %s AS inbox
+			WITH distinct_inbox_keys AS MATERIALIZED (
+				SELECT DISTINCT inbox.key FROM %[1]s AS inbox
+			), head_jobs AS MATERIALIZED (
+				SELECT d.key, head.id AS head_id
+				FROM distinct_inbox_keys AS d
+				LEFT JOIN LATERAL (
+					SELECT j.id FROM %[2]s AS j
+					WHERE j.state = 'pending'::%[3]s AND j.metadata->>'riverpro_sequence_key' = d.key
+					ORDER BY j.id ASC
+					LIMIT 1
+				) AS head ON true
+			), eligible_keys AS MATERIALIZED (
+				SELECT h.key
+				FROM head_jobs AS h
 				WHERE NOT EXISTS (
-					SELECT 1 FROM %s AS active
-					WHERE active.metadata->>'riverpro_sequence_key' = inbox.key
+					SELECT 1 FROM %[2]s AS active
+					WHERE active.metadata->>'riverpro_sequence_key' = h.key
 					  AND active.state IN ('available', 'retryable', 'running', 'scheduled')
+				)
+				AND (
+					h.head_id IS NULL OR NOT EXISTS (
+						SELECT 1 FROM %[2]s AS b
+						WHERE b.metadata->>'riverpro_sequence_key' = h.key
+						  AND b.id < h.head_id
+						  AND (
+							(b.state = 'cancelled' AND coalesce(b.metadata->>'riverpro_sequence_continue_on_cancelled', 'false') <> 'true')
+							OR
+							(b.state = 'discarded' AND coalesce(b.metadata->>'riverpro_sequence_continue_on_discarded', 'false') <> 'true')
+						  )
+					)
 				)
 			), ranked AS MATERIALIZED (
 				SELECT id, key, row_number() OVER (PARTITION BY key ORDER BY id) AS key_row
-				FROM %s WHERE key IN (SELECT key FROM eligible_keys)
+				FROM %[1]s WHERE key IN (SELECT key FROM eligible_keys)
 			), selected AS MATERIALIZED (
 				SELECT id, key FROM ranked ORDER BY key_row, key, id LIMIT $1
 			), consumed AS MATERIALIZED (
-				DELETE FROM %s AS inbox USING selected WHERE inbox.id = selected.id RETURNING inbox.key
+				DELETE FROM %[1]s AS inbox USING selected WHERE inbox.id = selected.id RETURNING inbox.key
 			), keys AS MATERIALIZED (
 				SELECT DISTINCT key FROM consumed
 			), next_jobs AS MATERIALIZED (
 				SELECT keys.key, candidate.id
 				FROM keys
 				LEFT JOIN LATERAL (
-					SELECT j.id FROM %s AS j
-					WHERE j.state = 'pending'::%s AND j.metadata->>'riverpro_sequence_key' = keys.key
+					SELECT j.id FROM %[2]s AS j
+					WHERE j.state = 'pending'::%[3]s AND j.metadata->>'riverpro_sequence_key' = keys.key
 					ORDER BY j.id LIMIT 1 FOR UPDATE SKIP LOCKED
 				) AS candidate ON true
 			), promoted AS (
-				UPDATE %s AS j
-				SET state = CASE WHEN j.scheduled_at <= $2 THEN 'available'::%s ELSE 'scheduled'::%s END
+				UPDATE %[2]s AS j
+				SET state = CASE WHEN j.scheduled_at <= $2 THEN 'available'::%[3]s ELSE 'scheduled'::%[3]s END
 				FROM next_jobs WHERE j.id = next_jobs.id RETURNING j.id
 			)
 			SELECT json_build_object(
 				'NumDeleted', (SELECT count(*) FROM consumed),
 				'NumPromoted', (SELECT count(*) FROM promoted),
-				'Continue', EXISTS (SELECT 1 FROM %s)
+				'Continue', EXISTS (SELECT 1 FROM %[1]s)
 			)
-		`, qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_job_state"), qt(schema, "river_job_sequence_inbox")), max, now)
+		`, qt(schema, "river_job_sequence_inbox"), qt(schema, "river_job"), qt(schema, "river_job_state")), max, now)
 	}
 	seqs, err := e.SequenceList(ctx, &SequenceListParams{Schema: params.Schema, MaxCount: max})
 	if err != nil {
@@ -4267,6 +4802,33 @@ func (e *Executor) WorkflowJobList(ctx context.Context, params *WorkflowJobListP
 	return out, nil
 }
 func (e *Executor) WorkflowListActive(ctx context.Context, params *WorkflowListParams) ([]*WorkflowListItem, error) {
+	if dbAvailable(e) {
+		schema := ""
+		limit := 100
+		after := ""
+		before := ""
+		if params != nil {
+			schema = params.Schema
+			limit = limitDefault(params.PaginationLimit, limit)
+			after = params.After
+			before = params.Before
+		}
+		return scanJSON[[]*WorkflowListItem](ctx, e.Executor, fmt.Sprintf(`
+			SELECT coalesce(json_agg(json_build_object('ID', id, 'Name', name, 'CreatedAt', created_at,
+				'CountAvailable', 0, 'CountCancelled', 0,
+				'CountCompleted', 0, 'CountDiscarded', 0,
+				'CountFailedDeps', 0, 'CountPending', 0, 'CountRetryable', CASE WHEN state='retryable' THEN 1 ELSE 0 END,
+				'CountRunning', 0, 'CountScheduled', CASE WHEN state='active' THEN 1 ELSE 0 END) ORDER BY id), '[]'::json)
+			FROM (
+				SELECT * FROM %s
+				WHERE state IN ('active', 'retryable')
+				  AND ($1 = '' OR id > $1)
+				  AND ($2 = '' OR id < $2)
+				ORDER BY id
+				LIMIT $3
+			) w
+		`, qt(schema, "river_workflow")), after, before, limit)
+	}
 	all, err := e.WorkflowListAll(ctx, params)
 	if err != nil {
 		return nil, err
@@ -4359,6 +4921,34 @@ func (e *Executor) WorkflowListByIDsForWaitEval(ctx context.Context, params *Wor
 	return out, nil
 }
 func (e *Executor) WorkflowListInactive(ctx context.Context, params *WorkflowListParams) ([]*WorkflowListItem, error) {
+	if dbAvailable(e) {
+		schema := ""
+		limit := 100
+		after := ""
+		before := ""
+		if params != nil {
+			schema = params.Schema
+			limit = limitDefault(params.PaginationLimit, limit)
+			after = params.After
+			before = params.Before
+		}
+		return scanJSON[[]*WorkflowListItem](ctx, e.Executor, fmt.Sprintf(`
+			SELECT coalesce(json_agg(json_build_object('ID', id, 'Name', name, 'CreatedAt', created_at,
+				'CountAvailable', 0, 'CountCancelled', CASE WHEN state='cancelled' THEN 1 ELSE 0 END,
+				'CountCompleted', CASE WHEN state='completed' THEN 1 ELSE 0 END,
+				'CountDiscarded', CASE WHEN state='discarded' THEN 1 ELSE 0 END,
+				'CountFailedDeps', 0, 'CountPending', 0, 'CountRetryable', 0,
+				'CountRunning', 0, 'CountScheduled', 0) ORDER BY id), '[]'::json)
+			FROM (
+				SELECT * FROM %s
+				WHERE state NOT IN ('active', 'retryable')
+				  AND ($1 = '' OR id > $1)
+				  AND ($2 = '' OR id < $2)
+				ORDER BY id
+				LIMIT $3
+			) w
+		`, qt(schema, "river_workflow")), after, before, limit)
+	}
 	all, err := e.WorkflowListAll(ctx, params)
 	if err != nil {
 		return nil, err

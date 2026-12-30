@@ -71,6 +71,10 @@ func TestMigrationLinesAndFS(t *testing.T) {
 		"001_create_river_pro_schema.down.sql",
 		"002_add_periodic_admin_and_spec.up.sql",
 		"002_add_periodic_admin_and_spec.down.sql",
+		"003_sequence_inbox_entries.up.sql",
+		"003_sequence_inbox_entries.down.sql",
+		"004_add_sequence_dead_letter_workflow_indexes.up.sql",
+		"004_add_sequence_dead_letter_workflow_indexes.down.sql",
 	} {
 		data, err := fs.ReadFile(migrationFS, "migration/pro/"+name)
 		if err != nil {

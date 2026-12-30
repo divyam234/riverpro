@@ -242,6 +242,50 @@ func exercisePeriodicJobs[TTx any](ctx context.Context, t *testing.T,
 		requireRowCount(ctx, t, exec, schema, "river_periodic_job", 1)
 	})
 
+	t.Run("PeriodicJobsKeepAliveMultipleStaleConfigured", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		stale := now.Add(-2 * time.Hour)
+
+		for _, id := range []string{"keep-a", "keep-b", "drop-c"} {
+			_, err := exec.PeriodicJobUpsert(ctx, &driver.PeriodicJobUpsertParams{
+				ID: id, Kind: "kind-" + id, NextRunAt: now.Add(time.Hour), Schema: schema, UpdatedAt: &stale,
+			})
+			require.NoError(t, err)
+		}
+
+		// Zero horizon must never delete rows.
+		reaped, err := exec.PeriodicJobKeepAliveAndReap(ctx, &driver.PeriodicJobKeepAliveAndReapParams{
+			ID: []string{"keep-a", "keep-b"}, Now: &now, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Empty(t, reaped)
+		requireRowCount(ctx, t, exec, schema, "river_periodic_job", 3)
+
+		// Multiple configured stale rows must be refreshed and survive reaping.
+		reaped, err = exec.PeriodicJobKeepAliveAndReap(ctx, &driver.PeriodicJobKeepAliveAndReapParams{
+			ID: []string{"keep-a", "keep-b"}, Now: &now, Schema: schema, StaleUpdatedAtHorizon: now.Add(-time.Hour),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"drop-c"}, periodicIDs(reaped))
+		requireRowCount(ctx, t, exec, schema, "river_periodic_job", 2)
+		for _, id := range []string{"keep-a", "keep-b"} {
+			got, err := exec.PeriodicJobGetByID(ctx, &driver.PeriodicJobGetByIDParams{ID: id, Schema: schema})
+			require.NoError(t, err)
+			require.True(t, got.UpdatedAt.Equal(now), "expected refreshed updated_at for %s", id)
+		}
+
+		// Nil ID slice reaps stale unconfigured rows.
+		require.NoError(t, exec.Exec(ctx, fmt.Sprintf(`UPDATE %s SET updated_at = $1`, qname(schema, "river_periodic_job")), stale))
+		reaped, err = exec.PeriodicJobKeepAliveAndReap(ctx, &driver.PeriodicJobKeepAliveAndReapParams{
+			ID: nil, Now: &now, Schema: schema, StaleUpdatedAtHorizon: now.Add(-time.Hour),
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"keep-a", "keep-b"}, periodicIDs(reaped))
+		requireRowCount(ctx, t, exec, schema, "river_periodic_job", 0)
+	})
+
 	t.Run("PeriodicJobsFullSpec", func(t *testing.T) {
 		t.Parallel()
 		exec, schema := execSchema(ctx, t, executorWithTx)
@@ -566,6 +610,96 @@ func exerciseSequences[TTx any](ctx context.Context, t *testing.T,
 		requireRowCount(ctx, t, exec, schema, "river_job_sequence", 1)
 		requireRowCount(ctx, t, exec, schema, "river_job_sequence_inbox", 3)
 	})
+
+	t.Run("SequenceHaltingAndInspection", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		insertSeq := func(key, kind string, state rivertype.JobState, metaExtra string, finalizedAt *time.Time) *rivertype.JobRow {
+			meta := fmt.Sprintf(`{"riverpro_sequence_key":%q%s}`, key, metaExtra)
+			return insertJob(ctx, t, exec, schema, kind, state, []byte(meta), []byte(`{}`), finalizedAt)
+		}
+
+		// Halted by cancelled job without continue_on_cancelled.
+		haltKey := "halt-seq"
+		_, err := exec.SequenceAppendMany(ctx, &driver.SequenceAppendManyParams{Schema: schema, SeqKeys: []string{haltKey, haltKey}})
+		require.NoError(t, err)
+		halting := insertSeq(haltKey, "k1", rivertype.JobStateCancelled, `,"riverpro_sequence_continue_on_cancelled":false`, &now)
+		head := insertSeq(haltKey, "k2", rivertype.JobStatePending, "", nil)
+		second := insertSeq(haltKey, "k3", rivertype.JobStatePending, "", nil)
+
+		promoteNow := time.Now().UTC().Add(time.Second)
+		promoted, err := exec.SequencePromote(ctx, &driver.SequencePromoteParams{Keys: []string{haltKey}, Now: &promoteNow, Schema: schema})
+		require.NoError(t, err)
+		require.Empty(t, promoted.PromotedKeys)
+		require.Equal(t, []string{haltKey}, promoted.SkippedKeys)
+
+		fromTable, err := exec.SequencePromoteFromTable(ctx, &driver.SequencePromoteFromTableParams{Max: 10, Now: &promoteNow, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, 0, fromTable.NumPromoted)
+
+		inspect, err := exec.SequenceInspect(ctx, &driver.SequenceInspectParams{Key: haltKey, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, haltKey, inspect.Key)
+		require.NotNil(t, inspect.Head)
+		require.Equal(t, head.ID, inspect.Head.ID)
+		require.NotNil(t, inspect.HaltedBy)
+		require.Equal(t, halting.ID, inspect.HaltedBy.ID)
+		require.Len(t, inspect.Blockers, 1)
+
+		cntExact, err := exec.SequenceCountPending(ctx, &driver.SequenceCountPendingParams{Key: haltKey, Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, 2, cntExact.Count)
+		require.False(t, cntExact.HasMore)
+
+		cntCapped, err := exec.SequenceCountPending(ctx, &driver.SequenceCountPendingParams{Key: haltKey, Max: 1, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, 1, cntCapped.Count)
+		require.True(t, cntCapped.HasMore)
+
+		page1, err := exec.SequenceJobList(ctx, &driver.SequenceJobListParams{Key: haltKey, Max: 2, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []int64{halting.ID, head.ID}, jobIDs(page1.Jobs))
+		require.False(t, page1.HasEarlier)
+		require.True(t, page1.HasLater)
+
+		page2, err := exec.SequenceJobList(ctx, &driver.SequenceJobListParams{Key: haltKey, AfterID: &head.ID, Max: 2, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []int64{second.ID}, jobIDs(page2.Jobs))
+		require.True(t, page2.HasEarlier)
+		require.False(t, page2.HasLater)
+
+		backPage, err := exec.SequenceJobList(ctx, &driver.SequenceJobListParams{Key: haltKey, BeforeID: &second.ID, Max: 1, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []int64{head.ID}, jobIDs(backPage.Jobs))
+		require.True(t, backPage.HasEarlier)
+		require.True(t, backPage.HasLater)
+
+		// Delete halting job -> promotion succeeds.
+		_, err = exec.JobDelete(ctx, &riverdriver.JobDeleteParams{ID: halting.ID, Schema: schema})
+		require.NoError(t, err)
+		promoted, err = exec.SequencePromote(ctx, &driver.SequencePromoteParams{Keys: []string{haltKey}, Now: &promoteNow, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []string{haltKey}, promoted.PromotedKeys)
+		gotHead, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: head.ID, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateAvailable, gotHead.State)
+
+		// ContinueOnDiscarded allows promotion past discarded job.
+		contKey := "cont-seq"
+		_, err = exec.SequenceAppendMany(ctx, &driver.SequenceAppendManyParams{Schema: schema, SeqKeys: []string{contKey}})
+		require.NoError(t, err)
+		_ = insertSeq(contKey, "k1", rivertype.JobStateDiscarded, `,"riverpro_sequence_continue_on_discarded":true`, &now)
+		contNext := insertSeq(contKey, "k2", rivertype.JobStatePending, "", nil)
+		promoteNow = time.Now().UTC().Add(time.Second)
+		promoted, err = exec.SequencePromote(ctx, &driver.SequencePromoteParams{Keys: []string{contKey}, Now: &promoteNow, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []string{contKey}, promoted.PromotedKeys)
+		gotCont, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: contNext.ID, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateAvailable, gotCont.State)
+	})
 }
 
 func exerciseActiveJobRescue[TTx any](ctx context.Context, t *testing.T,
@@ -700,6 +834,81 @@ func exerciseDeadLetter[TTx any](ctx context.Context, t *testing.T,
 		require.Equal(t, rivertype.JobStateAvailable, moved.State)
 		requireRowCount(ctx, t, exec, schema, "river_job_dead_letter", 0)
 	})
+
+	t.Run("DeadLetterListAndAutocomplete", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		insertDL := func(kind, queue string, priority int, tags []string) *rivertype.JobRow {
+			job, err := exec.JobInsertFull(ctx, &riverdriver.JobInsertFullParams{
+				CreatedAt: &now, EncodedArgs: []byte(`{}`), FinalizedAt: &now, Kind: kind,
+				MaxAttempts: 3, Metadata: []byte(`{}`), Priority: priority, Queue: queue,
+				ScheduledAt: &now, Schema: schema, State: rivertype.JobStateDiscarded, Tags: tags,
+			})
+			require.NoError(t, err)
+			require.NoError(t, exec.Exec(ctx, fmt.Sprintf(`
+				INSERT INTO %s (id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states, dead_lettered_at)
+				SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states, now()
+				FROM %s WHERE id = $1
+			`, qname(schema, "river_job_dead_letter"), qname(schema, "river_job")), job.ID))
+			return job
+		}
+
+		j1 := insertDL("EmailSend", "mail_q", 1, []string{"t1", "common"})
+		j2 := insertDL("email_bounce", "mail_q", 2, []string{"t2"})
+		j3 := insertDL("100%_literal", "billing_q", 1, []string{"t1", "t3"})
+		j4 := insertDL("emailSend", "billing_q", 3, []string{"t3"})
+
+		// Descending ID order & cursor pagination.
+		listed, err := exec.JobDeadLetterList(ctx, &driver.JobDeadLetterListParams{Max: 2, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []int64{j4.ID, j3.ID}, jobIDs(listed))
+
+		after := j3.ID
+		page2, err := exec.JobDeadLetterList(ctx, &driver.JobDeadLetterListParams{AfterID: &after, Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, []int64{j2.ID, j1.ID}, jobIDs(page2))
+
+		// OR within filter, AND across filters.
+		filtered, err := exec.JobDeadLetterList(ctx, &driver.JobDeadLetterListParams{
+			Kinds:      []string{"EmailSend", "100%_literal"},
+			Queues:     []string{"mail_q", "billing_q"},
+			Priorities: []int16{1},
+			Tags:       []string{"t1", "unused"},
+			Max:        10,
+			Schema:     schema,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []int64{j3.ID, j1.ID}, jobIDs(filtered))
+
+		// Autocomplete: ASCII-folded byte ordering + tie-break on original bytes.
+		kinds, err := exec.JobDeadLetterAutocomplete(ctx, &driver.JobDeadLetterAutocompleteParams{
+			Facet: "kind", Match: "EMAIL", Max: 10, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"email_bounce", "EmailSend", "emailSend"}, kinds)
+
+		// Exclude is exact and case-sensitive.
+		kindsExcl, err := exec.JobDeadLetterAutocomplete(ctx, &driver.JobDeadLetterAutocompleteParams{
+			Facet: "kind", Match: "email", Exclude: []string{"EmailSend"}, Max: 10, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"email_bounce", "emailSend"}, kindsExcl)
+
+		// Literal prefix match handles SQL LIKE metacharacters safely.
+		literal, err := exec.JobDeadLetterAutocomplete(ctx, &driver.JobDeadLetterAutocompleteParams{
+			Facet: "kind", Match: "100%_", Max: 10, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"100%_literal"}, literal)
+
+		queues, err := exec.JobDeadLetterAutocomplete(ctx, &driver.JobDeadLetterAutocompleteParams{
+			Facet: "queue", Max: 1, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"billing_q"}, queues)
+	})
 }
 
 func exerciseWorkflowPersistence[TTx any](ctx context.Context, t *testing.T,
@@ -745,6 +954,27 @@ func exerciseWorkflowPersistence[TTx any](ctx context.Context, t *testing.T,
 		inactive, err := exec.WorkflowListInactive(ctx, &driver.WorkflowListParams{Schema: schema, PaginationLimit: 10})
 		require.NoError(t, err)
 		require.Contains(t, workflowListIDs(inactive), "wf-b")
+		require.NotContains(t, workflowListIDs(inactive), "wf-a")
+	})
+
+	t.Run("WorkflowListActiveSkipsInactiveHistory", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		ids := []string{"wf-001", "wf-002", "wf-003", "wf-004", "wf-005"}
+		names := []string{"n1", "n2", "n3", "n4", "n5"}
+		require.NoError(t, exec.WorkflowInsertMany(ctx, &driver.WorkflowInsertManyParams{IDs: ids, Names: names, Schema: schema}))
+		_, err := exec.WorkflowFinalizeIfCompleteMany(ctx, &driver.WorkflowFinalizeIfCompleteManyParams{Now: now, Schema: schema, WorkflowIDs: ids[:4]})
+		require.NoError(t, err)
+
+		active, err := exec.WorkflowListActive(ctx, &driver.WorkflowListParams{Schema: schema, PaginationLimit: 1})
+		require.NoError(t, err)
+		require.Equal(t, []string{"wf-005"}, workflowListIDs(active))
+
+		inactive, err := exec.WorkflowListInactive(ctx, &driver.WorkflowListParams{Schema: schema, PaginationLimit: 10})
+		require.NoError(t, err)
+		require.Equal(t, ids[:4], workflowListIDs(inactive))
 	})
 }
 
@@ -965,6 +1195,22 @@ func exerciseConcurrencyLimits[TTx any](ctx context.Context, t *testing.T,
 		require.NotEqual(t, blocked.ID, jobs[0].ID)
 	})
 
+	t.Run("ConcurrencyGlobalPartitionedByNestedAndEscapedArgs", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		_ = insertJob(ctx, t, exec, schema, "nested-kind", rivertype.JobStateRunning, []byte(`{}`), []byte(`{"customer":{"id":"a"},"region.code":"us"}`), nil)
+		blocked := insertJob(ctx, t, exec, schema, "nested-kind", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{"customer":{"id":"a"},"region.code":"us"}`), nil)
+		diffNested := insertJob(ctx, t, exec, schema, "nested-kind", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{"customer":{"id":"b"},"region.code":"us"}`), nil)
+		missingNested := insertJob(ctx, t, exec, schema, "nested-kind", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{"customer":"not-an-object","region.code":"us"}`), nil)
+
+		jobs := fetch(ctx, t, exec, schema, "client-nested", &driver.JobGetAvailableLimitedParams{
+			GlobalLimit:     1,
+			PartitionByArgs: []string{"customer.id", `region\.code`},
+		})
+		require.ElementsMatch(t, []int64{diffNested.ID, missingNested.ID}, jobIDs(jobs))
+		require.NotContains(t, jobIDs(jobs), blocked.ID)
+	})
+
 	t.Run("ConcurrencyGlobalPartitionedByAllArgsWhenEmptySlice", func(t *testing.T) {
 		t.Parallel()
 		exec, schema := execSchema(ctx, t, executorWithTx)
@@ -1176,9 +1422,14 @@ func exerciseDocumentedExecutorAPI[TTx any](ctx context.Context, t *testing.T,
 		require.NoError(t, err)
 		require.True(t, locked)
 
+		queueNow := time.Now().UTC()
+		_, err = exec.QueueCreateOrSetUpdatedAt(ctx, &riverdriver.QueueCreateOrSetUpdatedAtParams{Name: "default", Metadata: []byte(`{"concurrency":{"global_limit":3}}`), Now: &queueNow, Schema: schema})
+		require.NoError(t, err)
 		queueMeta, err := exec.QueueGetMetadataForInsert(ctx, &driver.QueueGetMetadataForInsertParams{Names: []string{"default", "missing"}, Schema: schema})
 		require.NoError(t, err)
-		require.NotNil(t, queueMeta)
+		require.Len(t, queueMeta, 1)
+		require.Equal(t, "default", queueMeta[0].Name)
+		require.JSONEq(t, `{"global_limit":3}`, string(queueMeta[0].Concurrency))
 
 		available := insertJob(ctx, t, exec, schema, "api-kind-a", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{"n":1}`), nil)
 		_ = insertJob(ctx, t, exec, schema, "api-kind-b", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{"n":2}`), nil)
@@ -1260,6 +1511,13 @@ func exerciseDocumentedExecutorAPI[TTx any](ctx context.Context, t *testing.T,
 		require.NoError(t, err)
 		require.Equal(t, deadOne.ID, deletedDead.ID)
 
+		listedDead, err := exec.JobDeadLetterList(ctx, &driver.JobDeadLetterListParams{Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.NotNil(t, listedDead)
+		autoDead, err := exec.JobDeadLetterAutocomplete(ctx, &driver.JobDeadLetterAutocompleteParams{Facet: "kind", Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.NotNil(t, autoDead)
+
 		deadTwo := insertJob(ctx, t, exec, schema, "dead-move-discarded", rivertype.JobStateDiscarded, []byte(`{}`), []byte(`{}`), &oldDone)
 		require.NoError(t, exec.Exec(ctx, fmt.Sprintf(`
 			INSERT INTO %s (id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states, dead_lettered_at)
@@ -1278,6 +1536,15 @@ func exerciseDocumentedExecutorAPI[TTx any](ctx context.Context, t *testing.T,
 		stalled, err := exec.SequenceScanAndPromoteStalled(ctx, &driver.SequenceScanAndPromoteStalledParams{GracePeriod: time.Millisecond, Max: 10, Now: &now, Schema: schema})
 		require.NoError(t, err)
 		require.NotNil(t, stalled)
+		inspected, err := exec.SequenceInspect(ctx, &driver.SequenceInspectParams{Key: "api-seq-a", Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, "api-seq-a", inspected.Key)
+		pendingCount, err := exec.SequenceCountPending(ctx, &driver.SequenceCountPendingParams{Key: "api-seq-a", Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.NotNil(t, pendingCount)
+		seqJobs, err := exec.SequenceJobList(ctx, &driver.SequenceJobListParams{Key: "api-seq-a", Max: 10, Schema: schema})
+		require.NoError(t, err)
+		require.NotNil(t, seqJobs)
 
 		require.NoError(t, exec.WorkflowInsertMany(ctx, &driver.WorkflowInsertManyParams{IDs: []string{"wf-api", "wf-api-final"}, Names: []string{"api", "api-final"}, Schema: schema}))
 		root := insertWorkflowJob(ctx, t, exec, schema, "wf-api", "root", nil, rivertype.JobStateCompleted, &now)

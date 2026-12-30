@@ -1,6 +1,6 @@
 # AGENTS.md
 
-River Pro — a Go extension on top of [River](https://github.com/riverqueue/river) v0.48.0 (job queue) adding BatchWorker, Sequences, Ephemeral jobs, Workflows, DeadLetter, Durable Periodic Jobs, and global/per-partition concurrency limits.
+River Pro — a Go extension on top of [River](https://github.com/riverqueue/river) v0.51.3 (job queue) adding BatchWorker, Sequences, Ephemeral jobs, Workflows, DeadLetter, Durable Periodic Jobs, dynamic queues with runtime concurrency overrides, and global/per-partition concurrency limits (River Pro v0.35.0 PostgreSQL parity).
 
 ## Layout
 
@@ -55,6 +55,19 @@ Go runs different test packages in parallel by default, and `riverprodatabasesql
 - For dry-run / SQL inspection: `migrate-get --line pro --version 1 --up`.
 - The CLI also accepts `--dry-run`, `--max-steps`, `--target-version`. Defaults to `DATABASE_URL` env var if `--database-url` is empty.
 - `002_add_periodic_admin_and_spec` extends `river_periodic_job` with `paused_at`, `kind`, `args` (jsonb), `queue`, `priority`, `max_attempts`, `tags`, `cron_expression`, `cron_timezone`, plus indexes `river_periodic_job_active_next_run_at_idx` and `river_periodic_job_kind_idx`. The Pro enqueuer loop relies on all of these.
+- `003_sequence_inbox_entries` adds `river_job_sequence_inbox` for bounded sequence promotion cleanup.
+- `004_add_sequence_dead_letter_workflow_indexes` adds additive indexes for sequence key/id lookups, dead-letter filtering (`kind`, `queue`, GIN `tags`), and active workflow listing.
+
+## River Pro v0.35.0 Parity Features (PostgreSQL)
+
+- **Dynamic queues & runtime concurrency overrides**:
+  - `QueueBundle.Add` / `AddPro` / `Remove` / `Resize` use a thread-safe `queueStateStore` (with rollback on failed `Add`/`AddPro`), persist actual `max_workers` in `river_producer`, and keep `queueRetentionCleanerLoop` working for dynamically added queues.
+  - `proPilot.QueueMetadataChanged` applies runtime `river_queue.metadata->'concurrency'` overrides (missing / `null` / `{}` clears the override back to static `ProQueues`).
+  - `PartitionConfig.ByArgs` supports nested dot notation (`customer.id`) and escaped literal dots (`customer\.id`) via `prodriver.ParsePartitionArgPath`.
+- **`database/sql` LISTEN/NOTIFY**: `riverprodatabasesql.NewWithPgxListener(dbPool, listenerPool)` pairs a `database/sql` pool with a dedicated `pgxpool.Pool` listener.
+- **Sequences (`v0.31.0`, `v0.34.0`)**: `SequenceOpts.KindGroup` (mutually exclusive with `ExcludeKind`), halted sequence enforcement on insert and promotion, and `SequenceInspect` / `SequenceJobInspect` / `SequenceCountPending` / `SequenceJobList` (+ `Tx` variants).
+- **Dead Letter & Batching (`v0.33.0`, `v0.35.0`)**: `JobDeadLetterList` / `JobDeadLetterAutocomplete` / `JobDeadLetterDelete` (+ `Tx` variants), `HookJobDeadLetterMove` invocation on move, `NewClient` panic when `DeadLetter.Enabled` and `DiscardedJobRetentionPeriod < 0` across all client modes, and `riverbatch.WorkerOpts.Deadline` (earlier of `Deadline` and `MaxDelay`).
+- **Workflows & Periodic Jobs (`v0.31.0`, `v0.35.0`)**: `WorkflowListActive`/`WorkflowListInactive` query `river_workflow` state directly before `LIMIT`, and `PeriodicJobKeepAliveAndReap` refreshes multiple configured stale rows without reaping them.
 
 ## Durable Periodic Jobs
 

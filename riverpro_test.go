@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/divyam234/riverpro/riverworkflow"
+	prodriver "github.com/divyam234/riverpro/driver"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivershared/riverpilot"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/stretchr/testify/require"
 )
@@ -369,7 +371,7 @@ func TestNormalizeProQueuesValidation(t *testing.T) {
 func TestProProducerStatePartitionCounts(t *testing.T) {
 	t.Parallel()
 
-	state := &proProducerState{partition: PartitionConfig{ByKind: true, ByArgs: []string{"tenant"}}, running: map[string]int32{}}
+	state := &proProducerState{partition: PartitionConfig{ByKind: true, ByArgs: []string{"tenant"}}, running: map[int64]*rivertype.JobRow{}}
 	jobs := []*rivertype.JobRow{
 		{ID: 1, Queue: "default", Kind: "email", EncodedArgs: []byte(`{"other": 1, "tenant": "a"}`)},
 		{ID: 2, Queue: "default", Kind: "email", EncodedArgs: []byte(`{"tenant": "a"}`)},
@@ -384,6 +386,147 @@ func TestProProducerStatePartitionCounts(t *testing.T) {
 	keys, counts = state.snapshot()
 	require.Equal(t, []string{`kind=email|args={"tenant": "a"}`, `kind=email|args={"tenant": "b"}`}, keys)
 	require.Equal(t, []int32{1, 1}, counts)
+
+	// Re-computing snapshot for a runtime partition override uses the new config.
+	keys, counts = state.snapshotFor(PartitionConfig{ByKind: true})
+	require.Equal(t, []string{"kind=email"}, keys)
+	require.Equal(t, []int32{2}, counts)
+}
+
+func TestParsePartitionArgPathAndNestedKey(t *testing.T) {
+	t.Parallel()
+
+	segs, err := prodriver.ParsePartitionArgPath(`customer.id`)
+	require.NoError(t, err)
+	require.Equal(t, []string{"customer", "id"}, segs)
+
+	segs, err = prodriver.ParsePartitionArgPath(`customer\.id`)
+	require.NoError(t, err)
+	require.Equal(t, []string{"customer.id"}, segs)
+
+	segs, err = prodriver.ParsePartitionArgPath(`meta.a\\b.c`)
+	require.NoError(t, err)
+	require.Equal(t, []string{"meta", `a\b`, "c"}, segs)
+
+	for _, bad := range []string{"", ".a", "a.", "a..b", `a\`} {
+		_, err := prodriver.ParsePartitionArgPath(bad)
+		require.Error(t, err, "expected error for path %q", bad)
+	}
+
+	job := &rivertype.JobRow{ID: 1, Queue: "default", Kind: "sync", EncodedArgs: []byte(`{"customer":{"id":"c1"},"region.code":"eu"}`)}
+	require.Equal(t, `args={"customer.id": "c1", "region\\.code": "eu"}`, concurrencyPartitionKey(job, PartitionConfig{ByArgs: []string{`region\.code`, "customer.id"}}))
+	missingJob := &rivertype.JobRow{ID: 2, Queue: "default", Kind: "sync", EncodedArgs: []byte(`{"customer":"scalar"}`)}
+	require.Equal(t, `args={"customer.id": null}`, concurrencyPartitionKey(missingJob, PartitionConfig{ByArgs: []string{"customer.id"}}))
+}
+
+func TestQueueMetadataChangedOverrides(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cfg := &Config{ProQueues: map[string]QueueConfig{"q": {Concurrency: ConcurrencyConfig{GlobalLimit: 5, LocalLimit: 2}, MaxWorkers: 10}}}
+	store := newQueueStateStore(cfg)
+	pilot := newProPilot[any](nil, cfg, store)
+
+	// Non-empty object acts as full override.
+	require.NoError(t, pilot.QueueMetadataChanged(ctx, nil, &riverpilot.QueueMetadataChangedParams{
+		Queue: "q", Metadata: []byte(`{"concurrency":{"local_limit":1}}`),
+	}))
+	eff, ok := store.effectiveConcurrency("q")
+	require.True(t, ok)
+	require.Equal(t, ConcurrencyConfig{LocalLimit: 1}, eff)
+
+	// Empty object, null, and missing field clear override back to static config.
+	for _, meta := range []string{`{"concurrency":{}}`, `{"concurrency":null}`, `{}`, ``} {
+		require.NoError(t, pilot.QueueMetadataChanged(ctx, nil, &riverpilot.QueueMetadataChangedParams{
+			Queue: "q", Metadata: []byte(meta),
+		}))
+		eff, ok = store.effectiveConcurrency("q")
+		require.True(t, ok)
+		require.Equal(t, ConcurrencyConfig{GlobalLimit: 5, LocalLimit: 2}, eff, "meta=%s", meta)
+	}
+
+	// Malformed JSON or negative limits return error and keep existing override.
+	require.NoError(t, pilot.QueueMetadataChanged(ctx, nil, &riverpilot.QueueMetadataChangedParams{
+		Queue: "q", Metadata: []byte(`{"concurrency":{"global_limit":3}}`),
+	}))
+	require.Error(t, pilot.QueueMetadataChanged(ctx, nil, &riverpilot.QueueMetadataChangedParams{
+		Queue: "q", Metadata: []byte(`{"concurrency":{"global_limit":-1}}`),
+	}))
+	require.Error(t, pilot.QueueMetadataChanged(ctx, nil, &riverpilot.QueueMetadataChangedParams{
+		Queue: "q", Metadata: []byte(`{invalid`),
+	}))
+	eff, _ = store.effectiveConcurrency("q")
+	require.Equal(t, ConcurrencyConfig{GlobalLimit: 3}, eff)
+}
+
+func TestNewClientDeadLetterNegativeRetentionPanics(t *testing.T) {
+	t.Parallel()
+
+	drv := prodriver.NewWrapper[any](nil)
+	cases := []struct {
+		name string
+		cfg  *Config
+	}{
+		{name: "insert_only", cfg: &Config{Config: river.Config{DiscardedJobRetentionPeriod: -1}, DeadLetter: DeadLetterConfig{Enabled: true}}},
+		{name: "leader_election_disabled", cfg: &Config{Config: river.Config{Workers: river.NewWorkers(), LeaderElectionDisabled: true, DiscardedJobRetentionPeriod: -time.Second}, DeadLetter: DeadLetterConfig{Enabled: true}}},
+		{name: "normal_worker", cfg: &Config{Config: river.Config{Workers: river.NewWorkers(), DiscardedJobRetentionPeriod: -1}, DeadLetter: DeadLetterConfig{Enabled: true}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.PanicsWithValue(t, "riverpro: DeadLetter cannot be enabled when DiscardedJobRetentionPeriod is negative", func() {
+				_, _ = NewClient(drv, tc.cfg)
+			})
+		})
+	}
+}
+
+func TestDeadLetterAndSequenceValidationUnit(t *testing.T) {
+	t.Parallel()
+
+	c := JobDeadLetterListCursorFromJob(&rivertype.JobRow{ID: 42})
+	text, err := c.MarshalText()
+	require.NoError(t, err)
+	var decoded JobDeadLetterListCursor
+	require.NoError(t, decoded.UnmarshalText(text))
+	require.Equal(t, *c, decoded)
+	require.Error(t, decoded.UnmarshalText([]byte("")))
+	require.Error(t, decoded.UnmarshalText([]byte("abc")))
+	require.Error(t, decoded.UnmarshalText([]byte("-5")))
+	_, err = (JobDeadLetterListCursor{}).MarshalText()
+	require.Error(t, err)
+
+	_, _, err = normalizeDeadLetterListParams("s", &JobDeadLetterListParams{Max: 1001})
+	require.Error(t, err)
+	_, _, err = normalizeDeadLetterListParams("s", &JobDeadLetterListParams{Max: -1})
+	require.Error(t, err)
+	dp, pageSize, err := normalizeDeadLetterListParams("s", nil)
+	require.NoError(t, err)
+	require.Equal(t, 100, pageSize)
+	require.Equal(t, 101, dp.Max)
+
+	_, err = normalizeDeadLetterAutocompleteParams("s", nil)
+	require.Error(t, err)
+	_, err = normalizeDeadLetterAutocompleteParams("s", &JobDeadLetterAutocompleteParams{Facet: "invalid"})
+	require.Error(t, err)
+	_, err = normalizeDeadLetterAutocompleteParams("s", &JobDeadLetterAutocompleteParams{Facet: JobDeadLetterFacetKind, Max: 101})
+	require.Error(t, err)
+	_, err = normalizeDeadLetterAutocompleteParams("s", &JobDeadLetterAutocompleteParams{Facet: JobDeadLetterFacetKind, Exclude: make([]string, 101)})
+	require.Error(t, err)
+
+	_, err = normalizeSequenceCountPendingParams("s", nil)
+	require.Error(t, err)
+	_, err = normalizeSequenceCountPendingParams("s", &SequenceCountPendingParams{Key: "k", Max: 10001})
+	require.Error(t, err)
+	sc, err := normalizeSequenceCountPendingParams("s", &SequenceCountPendingParams{Key: "k"})
+	require.NoError(t, err)
+	require.Equal(t, 1000, sc.Max)
+
+	after, before := int64(1), int64(2)
+	_, err = normalizeSequenceJobListParams("s", &SequenceJobListParams{Key: "k", AfterID: &after, BeforeID: &before})
+	require.Error(t, err)
+	_, err = normalizeSequenceJobListParams("s", &SequenceJobListParams{Key: "k", Max: 1001})
+	require.Error(t, err)
 }
 
 func TestSequenceShouldContinue(t *testing.T) {
@@ -418,6 +561,12 @@ func TestSequenceKeyOptions(t *testing.T) {
 
 	byQueueKey := sequenceKey("queue-a", "kind-a", encoded, SequenceOpts{ByQueue: true}, args)
 	require.Equal(t, stableKey("queue=queue-a", "kind=kind-a"), byQueueKey)
+
+	groupKey := sequenceKey("queue-a", "kind-a", encoded, SequenceOpts{ByArgs: true, KindGroup: "billing"}, args)
+	require.Equal(t, stableKey("kind_group=billing", `args={"customer_id":"customer-1"}`), groupKey)
+	require.Equal(t, groupKey, sequenceKey("queue-a", "kind-b", encoded, SequenceOpts{ByArgs: true, KindGroup: "billing"}, args))
+	require.NotEqual(t, groupKey, sequenceKey("queue-a", "kind-a", encoded, SequenceOpts{ByArgs: true, KindGroup: "other"}, args))
+	require.NotEqual(t, groupKey, crossKindKey)
 }
 
 func TestRandomWorkflowIDIsCanonicalULID(t *testing.T) {

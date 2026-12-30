@@ -1,6 +1,7 @@
 package riverpro
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,13 +44,20 @@ type proPilot[TTx any] struct {
 	riverpilot.StandardPilot
 	archetype      *baseservice.Archetype
 	config         *Config
+	queueStore     *queueStateStore
 	driver         prodriver.ProDriver[TTx]
 	params         *riverpilot.PilotInitParams
 	ephemeralKinds map[string]bool
 }
 
-func newProPilot[TTx any](driver prodriver.ProDriver[TTx], config *Config) *proPilot[TTx] {
-	return &proPilot[TTx]{driver: driver, config: config}
+func newProPilot[TTx any](driver prodriver.ProDriver[TTx], config *Config, store ...*queueStateStore) *proPilot[TTx] {
+	var qs *queueStateStore
+	if len(store) > 0 && store[0] != nil {
+		qs = store[0]
+	} else {
+		qs = newQueueStateStore(config)
+	}
+	return &proPilot[TTx]{driver: driver, config: config, queueStore: qs}
 }
 
 func (p *proPilot[TTx]) PilotInit(archetype *baseservice.Archetype, params *riverpilot.PilotInitParams) {
@@ -234,6 +242,12 @@ func (p *proPilot[TTx]) JobInsertMany(ctx context.Context, exec riverdriver.Exec
 				return nil, errors.New("riverpro: sequences are not compatible with workflows")
 			}
 			opts := seqArgs.SequenceOpts()
+			if opts.KindGroup != "" && opts.ExcludeKind {
+				return nil, errors.New("riverpro: SequenceOpts.KindGroup and ExcludeKind cannot both be set")
+			}
+			if strings.ContainsRune(opts.KindGroup, 0) {
+				return nil, errors.New("riverpro: SequenceOpts.KindGroup must not contain NUL bytes")
+			}
 			seqKey := sequenceKey(job.Queue, job.Kind, job.EncodedArgs, opts, job.Args)
 			meta[metadataKeySequenceKey] = seqKey
 			meta[metadataKeySequenceContinueOnCancelled] = opts.ContinueOnCancelled
@@ -274,17 +288,17 @@ func (p *proPilot[TTx]) JobGetAvailable(ctx context.Context, exec riverdriver.Ex
 	if params == nil {
 		return nil, nil
 	}
-	qc, ok := p.queueConfig(params.Queue)
-	if ok && (qc.Concurrency.GlobalLimit > 0 || qc.Concurrency.LocalLimit > 0) {
+	eff, ok := p.effectiveConcurrency(params.Queue)
+	if ok && (eff.GlobalLimit > 0 || eff.LocalLimit > 0) {
 		limitedParams := &prodriver.JobGetAvailableLimitedParams{
 			JobGetAvailableParams: params,
-			GlobalLimit:           int32(qc.Concurrency.GlobalLimit),
-			LocalLimit:            int32(qc.Concurrency.LocalLimit),
-			PartitionByArgs:       qc.Concurrency.Partition.ByArgs,
-			PartitionByKind:       qc.Concurrency.Partition.ByKind,
+			GlobalLimit:           int32(eff.GlobalLimit),
+			LocalLimit:            int32(eff.LocalLimit),
+			PartitionByArgs:       eff.Partition.ByArgs,
+			PartitionByKind:       eff.Partition.ByKind,
 		}
 		if producerState, ok := state.(*proProducerState); ok {
-			limitedParams.CurrentProducerPartitionKeys, limitedParams.CurrentProducerPartitionRunningCounts = producerState.snapshot()
+			limitedParams.CurrentProducerPartitionKeys, limitedParams.CurrentProducerPartitionRunningCounts = producerState.snapshotFor(eff.Partition)
 		}
 		jobs, err := (&prodriver.Executor{Executor: exec}).JobGetAvailableLimited(ctx, limitedParams)
 		if err != nil {
@@ -295,7 +309,16 @@ func (p *proPilot[TTx]) JobGetAvailable(ctx context.Context, exec riverdriver.Ex
 		}
 		return &riverdriver.JobGetAvailableResult{Jobs: jobs}, nil
 	}
-	return p.StandardPilot.JobGetAvailable(ctx, exec, state, params)
+	res, err := p.StandardPilot.JobGetAvailable(ctx, exec, state, params)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil {
+		if producerState, ok := state.(*proProducerState); ok {
+			producerState.add(res.Jobs)
+		}
+	}
+	return res, nil
 }
 
 func (p *proPilot[TTx]) JobGetStuck(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobGetStuckParams) ([]*rivertype.JobRow, error) {
@@ -369,7 +392,12 @@ func (p *proPilot[TTx]) PeriodicJobUpsertMany(ctx context.Context, exec riverdri
 
 func (p *proPilot[TTx]) ProducerInit(ctx context.Context, exec riverdriver.Executor, params *riverpilot.ProducerInitParams) (int64, riverpilot.ProducerState, error) {
 	maxWorkers := int32(0)
-	if p != nil && p.config != nil {
+	if p != nil && p.queueStore != nil {
+		if mw, ok := p.queueStore.maxWorkersFor(params.Queue); ok {
+			maxWorkers = int32(mw)
+		}
+	}
+	if maxWorkers == 0 && p != nil && p.config != nil {
 		if queueConfig, ok := p.config.Queues[params.Queue]; ok {
 			maxWorkers = int32(queueConfig.MaxWorkers)
 		}
@@ -381,7 +409,52 @@ func (p *proPilot[TTx]) ProducerInit(ctx context.Context, exec riverdriver.Execu
 		return 0, nil, err
 	}
 	qc, _ := p.queueConfig(params.Queue)
-	return producer.ID, &proProducerState{queue: params.Queue, partition: qc.Concurrency.Partition, running: map[string]int32{}}, nil
+	return producer.ID, &proProducerState{queue: params.Queue, partition: qc.Concurrency.Partition, running: map[int64]*rivertype.JobRow{}}, nil
+}
+
+func (p *proPilot[TTx]) QueueMetadataChanged(ctx context.Context, exec riverdriver.Executor, params *riverpilot.QueueMetadataChangedParams) error {
+	if err := p.StandardPilot.QueueMetadataChanged(ctx, exec, params); err != nil {
+		return err
+	}
+	if p == nil || p.queueStore == nil || params == nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(params.Metadata)
+	if len(trimmed) == 0 {
+		p.queueStore.setConcurrencyOverride(params.Queue, nil)
+		return nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &envelope); err != nil {
+		return fmt.Errorf("riverpro: decode queue %q metadata: %w", params.Queue, err)
+	}
+	rawConc, exists := envelope["concurrency"]
+	if !exists {
+		p.queueStore.setConcurrencyOverride(params.Queue, nil)
+		return nil
+	}
+	rawConcTrimmed := bytes.TrimSpace(rawConc)
+	if len(rawConcTrimmed) == 0 || bytes.Equal(rawConcTrimmed, []byte("null")) {
+		p.queueStore.setConcurrencyOverride(params.Queue, nil)
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawConcTrimmed, &obj); err != nil {
+		return fmt.Errorf("riverpro: decode queue %q concurrency override: %w", params.Queue, err)
+	}
+	if len(obj) == 0 {
+		p.queueStore.setConcurrencyOverride(params.Queue, nil)
+		return nil
+	}
+	var cfg ConcurrencyConfig
+	if err := json.Unmarshal(rawConcTrimmed, &cfg); err != nil {
+		return fmt.Errorf("riverpro: decode queue %q concurrency override: %w", params.Queue, err)
+	}
+	if err := validateConcurrencyConfig(params.Queue, cfg); err != nil {
+		return err
+	}
+	p.queueStore.setConcurrencyOverride(params.Queue, &cfg)
+	return nil
 }
 
 func (p *proPilot[TTx]) ProducerKeepAlive(ctx context.Context, exec riverdriver.Executor, params *riverdriver.ProducerKeepAliveParams) error {
@@ -408,21 +481,16 @@ type proProducerState struct {
 	mu        sync.Mutex
 	queue     string
 	partition PartitionConfig
-	running   map[string]int32
+	running   map[int64]*rivertype.JobRow
 }
 
 func (s *proProducerState) JobFinish(job *rivertype.JobRow) {
 	if s == nil || job == nil {
 		return
 	}
-	key := concurrencyPartitionKey(job, s.partition)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running[key] <= 1 {
-		delete(s.running, key)
-		return
-	}
-	s.running[key]--
+	delete(s.running, job.ID)
 }
 
 func (s *proProducerState) add(jobs []*rivertype.JobRow) {
@@ -431,9 +499,12 @@ func (s *proProducerState) add(jobs []*rivertype.JobRow) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.running == nil {
+		s.running = make(map[int64]*rivertype.JobRow, len(jobs))
+	}
 	for _, job := range jobs {
 		if job != nil {
-			s.running[concurrencyPartitionKey(job, s.partition)]++
+			s.running[job.ID] = job
 		}
 	}
 }
@@ -442,18 +513,53 @@ func (s *proProducerState) snapshot() ([]string, []int32) {
 	if s == nil {
 		return nil, nil
 	}
+	return s.snapshotFor(s.partition)
+}
+
+func (s *proProducerState) snapshotFor(partition PartitionConfig) ([]string, []int32) {
+	if s == nil {
+		return nil, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keys := make([]string, 0, len(s.running))
-	for key := range s.running {
+	grouped := make(map[string]int32, len(s.running))
+	for _, job := range s.running {
+		if job != nil {
+			grouped[concurrencyPartitionKey(job, partition)]++
+		}
+	}
+	keys := make([]string, 0, len(grouped))
+	for key := range grouped {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	counts := make([]int32, len(keys))
 	for i, key := range keys {
-		counts[i] = s.running[key]
+		counts[i] = grouped[key]
 	}
 	return keys, counts
+}
+
+func lookupNestedJSONArg(raw map[string]json.RawMessage, segments []string) json.RawMessage {
+	if len(raw) == 0 || len(segments) == 0 {
+		return nil
+	}
+	cur, ok := raw[segments[0]]
+	if !ok {
+		return nil
+	}
+	for _, seg := range segments[1:] {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(cur, &obj); err != nil || obj == nil {
+			return nil
+		}
+		next, ok := obj[seg]
+		if !ok {
+			return nil
+		}
+		cur = next
+	}
+	return cur
 }
 
 func concurrencyPartitionKey(job *rivertype.JobRow, partition PartitionConfig) string {
@@ -465,27 +571,31 @@ func concurrencyPartitionKey(job *rivertype.JobRow, partition PartitionConfig) s
 		args := string(job.EncodedArgs)
 		if len(partition.ByArgs) > 0 {
 			var raw map[string]json.RawMessage
-			if json.Unmarshal(job.EncodedArgs, &raw) == nil {
-				keys := append([]string(nil), partition.ByArgs...)
-				sort.Strings(keys)
-				var b strings.Builder
-				b.WriteByte('{')
-				for i, key := range keys {
-					if i > 0 {
-						b.WriteString(", ")
-					}
-					name, _ := json.Marshal(key)
-					b.Write(name)
-					b.WriteString(": ")
-					if value, ok := raw[key]; ok {
-						b.Write(value)
-					} else {
-						b.WriteString("null")
-					}
+			_ = json.Unmarshal(job.EncodedArgs, &raw)
+			keys := append([]string(nil), partition.ByArgs...)
+			sort.Strings(keys)
+			var b strings.Builder
+			b.WriteByte('{')
+			for i, key := range keys {
+				if i > 0 {
+					b.WriteString(", ")
 				}
-				b.WriteByte('}')
-				args = b.String()
+				name, _ := json.Marshal(key)
+				b.Write(name)
+				b.WriteString(": ")
+				segments, err := prodriver.ParsePartitionArgPath(key)
+				var value json.RawMessage
+				if err == nil {
+					value = lookupNestedJSONArg(raw, segments)
+				}
+				if len(value) > 0 {
+					b.Write(bytes.TrimSpace(value))
+				} else {
+					b.WriteString("null")
+				}
 			}
+			b.WriteByte('}')
+			args = b.String()
 		}
 		parts = append(parts, "args="+args)
 	}
@@ -496,14 +606,34 @@ func concurrencyPartitionKey(job *rivertype.JobRow, partition PartitionConfig) s
 }
 
 func (p *proPilot[TTx]) queueConfig(queue string) (QueueConfig, bool) {
+	if p == nil {
+		return QueueConfig{}, false
+	}
+	if p.queueStore != nil {
+		return p.queueStore.proQueue(queue)
+	}
 	if queue == "" {
 		queue = "default"
 	}
-	if p == nil || p.config == nil || p.config.ProQueues == nil {
+	if p.config == nil || p.config.ProQueues == nil {
 		return QueueConfig{}, false
 	}
 	qc, ok := p.config.ProQueues[queue]
 	return qc, ok
+}
+
+func (p *proPilot[TTx]) effectiveConcurrency(queue string) (ConcurrencyConfig, bool) {
+	if p == nil {
+		return ConcurrencyConfig{}, false
+	}
+	if p.queueStore != nil {
+		return p.queueStore.effectiveConcurrency(queue)
+	}
+	qc, ok := p.queueConfig(queue)
+	if !ok {
+		return ConcurrencyConfig{}, false
+	}
+	return qc.Concurrency, true
 }
 
 func (p *proPilot[TTx]) isEphemeral(job *riverdriver.JobInsertFastParams) bool {
@@ -549,7 +679,9 @@ func sequenceKey(queue, kind string, encodedArgs []byte, opts SequenceOpts, args
 	if opts.ByQueue {
 		parts = append(parts, "queue="+queue)
 	}
-	if !opts.ExcludeKind {
+	if opts.KindGroup != "" {
+		parts = append(parts, "kind_group="+opts.KindGroup)
+	} else if !opts.ExcludeKind {
 		parts = append(parts, "kind="+kind)
 	}
 	if opts.ByArgs {
@@ -653,14 +785,17 @@ func sequenceActiveCounts(ctx context.Context, exec riverdriver.Executor, schema
 			SELECT r.queue, r.key, count(j.id)::integer AS count
 			FROM requested AS r
 			LEFT JOIN %s AS j
-			  ON j.queue = r.queue
-			 AND j.metadata->>$2 = r.key
-			 AND j.state IN ('available','running','retryable','scheduled','pending')
+			  ON j.metadata->>$2 = r.key
+			 AND (
+				j.state IN ('available','running','retryable','scheduled','pending')
+				OR (j.state = 'cancelled' AND coalesce(j.metadata->>$3, 'false') <> 'true')
+				OR (j.state = 'discarded' AND coalesce(j.metadata->>$4, 'false') <> 'true')
+			 )
 			GROUP BY r.queue, r.key
 		)
 		SELECT coalesce(json_agg(grouped ORDER BY queue, key), '[]'::json)
 		FROM grouped
-	`, qTableName(schema, "river_job")), payload, metadataKeySequenceKey).Scan(&encodedCounts)
+	`, qTableName(schema, "river_job")), payload, metadataKeySequenceKey, metadataKeySequenceContinueOnCancelled, metadataKeySequenceContinueOnDiscarded).Scan(&encodedCounts)
 	if err != nil {
 		return nil, err
 	}

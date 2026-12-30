@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -874,3 +876,482 @@ func (w *matrixPeriodicArgsWorker) Work(ctx context.Context, job *river.Job[matr
 }
 
 var _ riverpilot.Pilot = (*proPilot[pgx.Tx])(nil)
+
+// --- Dynamic queues, runtime concurrency overrides, KindGroup, sequence inspection, DLQ ---
+
+type dynQueueJobArgs struct {
+	ID string `json:"id"`
+}
+
+func (dynQueueJobArgs) Kind() string { return "dyn_queue_job" }
+
+type dynHoldJobArgs struct {
+	Tenant string `json:"tenant"`
+	Slot   string `json:"slot"`
+}
+
+func (dynHoldJobArgs) Kind() string { return "dyn_hold_job" }
+
+type kindGroupAArgs struct {
+	Entity string `json:"entity" river:"sequence"`
+}
+
+func (kindGroupAArgs) Kind() string { return "kind_group_a" }
+func (kindGroupAArgs) SequenceOpts() SequenceOpts {
+	return SequenceOpts{ByArgs: true, KindGroup: "entity_group"}
+}
+
+type kindGroupBArgs struct {
+	Entity string `json:"entity" river:"sequence"`
+}
+
+func (kindGroupBArgs) Kind() string { return "kind_group_b" }
+func (kindGroupBArgs) SequenceOpts() SequenceOpts {
+	return SequenceOpts{ByArgs: true, KindGroup: "entity_group"}
+}
+
+type kindGroupOtherArgs struct {
+	Entity string `json:"entity" river:"sequence"`
+}
+
+func (kindGroupOtherArgs) Kind() string { return "kind_group_other" }
+func (kindGroupOtherArgs) SequenceOpts() SequenceOpts {
+	return SequenceOpts{ByArgs: true, KindGroup: "other_group"}
+}
+
+type kindGroupConflictArgs struct{}
+
+func (kindGroupConflictArgs) Kind() string { return "kind_group_conflict" }
+func (kindGroupConflictArgs) SequenceOpts() SequenceOpts {
+	return SequenceOpts{ExcludeKind: true, KindGroup: "bad"}
+}
+
+type haltedSeqArgs struct {
+	Key string `json:"key" river:"sequence"`
+}
+
+func (haltedSeqArgs) Kind() string { return "halted_seq" }
+func (haltedSeqArgs) SequenceOpts() SequenceOpts {
+	return SequenceOpts{ByArgs: true}
+}
+
+func TestProFeatureMatrix_DynamicQueuesAndResize(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan string, 16)
+	release := make(chan struct{})
+	var curActive, maxActive atomic.Int32
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, river.WorkFunc(func(ctx context.Context, job *river.Job[dynQueueJobArgs]) error {
+		cur := curActive.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer curActive.Add(-1)
+		started <- job.Args.ID
+		<-release
+		return nil
+	}))
+
+	// Start with ProQueues == nil to verify AddPro works even when nil at startup.
+	client, drv, schema := newMatrixClient(t, ctx, &Config{
+		Config: river.Config{Workers: workers},
+	})
+	require.Nil(t, client.config.ProQueues)
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		_ = client.Stop(context.Background())
+	})
+
+	// AddPro dynamically after Start.
+	dynQueue := "dyn_pro_q"
+	require.NoError(t, client.Queues().AddPro(dynQueue, QueueConfig{
+		MaxWorkers:                  4,
+		FetchCooldown:               10 * time.Millisecond,
+		FetchPollInterval:           20 * time.Millisecond,
+		CompletedJobRetentionPeriod: time.Millisecond,
+		Concurrency:                 ConcurrencyConfig{LocalLimit: 1},
+	}))
+
+	// Duplicate AddPro must fail cleanly without overwriting existing state.
+	err := client.Queues().AddPro(dynQueue, QueueConfig{MaxWorkers: 99, Concurrency: ConcurrencyConfig{LocalLimit: 99}})
+	require.Error(t, err)
+	qc, ok := client.queueStore.proQueue(dynQueue)
+	require.True(t, ok)
+	require.Equal(t, 4, qc.MaxWorkers)
+	require.Equal(t, 1, qc.Concurrency.LocalLimit)
+
+	// ProducerList must record actual MaxWorkers (not 0).
+	waitMatrix(t, func() bool {
+		prods, err := client.ProducerList(ctx, &ProducerListOpts{Queue: dynQueue})
+		return err == nil && len(prods) == 1 && prods[0].MaxWorkers == 4
+	})
+
+	// Insert two jobs; LocalLimit=1 on dynamic Pro queue must allow only 1 active.
+	_, err = client.InsertMany(ctx, []river.InsertManyParams{
+		{Args: dynQueueJobArgs{ID: "j1"}, InsertOpts: &river.InsertOpts{Queue: dynQueue}},
+		{Args: dynQueueJobArgs{ID: "j2"}, InsertOpts: &river.InsertOpts{Queue: dynQueue}},
+	})
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dynamic queue job did not start")
+	}
+	time.Sleep(120 * time.Millisecond)
+	require.EqualValues(t, 1, maxActive.Load(), "dynamic Pro queue LocalLimit=1 must throttle execution")
+
+	// Resize drains active jobs and updates MaxWorkers while preserving Pro config.
+	resizeDone := make(chan error, 1)
+	go func() {
+		resizeDone <- client.Queues().Resize(ctx, dynQueue, 7)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	require.NoError(t, <-resizeDone)
+
+	waitMatrix(t, func() bool {
+		prods, err := client.ProducerList(ctx, &ProducerListOpts{Queue: dynQueue})
+		return err == nil && len(prods) == 1 && prods[0].MaxWorkers == 7
+	})
+	qc, ok = client.queueStore.proQueue(dynQueue)
+	require.True(t, ok)
+	require.Equal(t, 7, qc.MaxWorkers)
+	require.Equal(t, 1, qc.Concurrency.LocalLimit)
+
+	// Retention cleaner loop must run for dynamically added Pro queues even when ProQueues was nil at startup.
+	old := time.Now().Add(-time.Hour)
+	expired, err := drv.GetExecutor().JobInsertFull(ctx, &riverdriver.JobInsertFullParams{
+		CreatedAt: &old, EncodedArgs: []byte(`{}`), FinalizedAt: &old, Kind: "dyn_old",
+		MaxAttempts: 1, Priority: 1, Metadata: []byte(`{}`), Queue: dynQueue,
+		ScheduledAt: &old, Schema: schema, State: rivertype.JobStateCompleted,
+	})
+	require.NoError(t, err)
+	waitMatrix(t, func() bool {
+		_, err := drv.GetExecutor().JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: expired.ID, Schema: schema})
+		return errors.Is(err, rivertype.ErrNotFound)
+	})
+
+	// Remove cleans up Pro queue state.
+	require.NoError(t, client.Queues().Remove(ctx, dynQueue))
+	_, ok = client.queueStore.proQueue(dynQueue)
+	require.False(t, ok)
+	_, ok = client.queueStore.maxWorkersFor(dynQueue)
+	require.False(t, ok)
+
+	// Standard Add records MaxWorkers as well.
+	stdQueue := "dyn_std_q"
+	require.NoError(t, client.Queues().Add(stdQueue, river.QueueConfig{MaxWorkers: 3}))
+	waitMatrix(t, func() bool {
+		prods, err := client.ProducerList(ctx, &ProducerListOpts{Queue: stdQueue})
+		return err == nil && len(prods) == 1 && prods[0].MaxWorkers == 3
+	})
+	require.NoError(t, client.Queues().Remove(ctx, stdQueue))
+}
+
+func TestProFeatureMatrix_RuntimeConcurrencyMetadataOverride(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	gates := map[string]chan struct{}{}
+	started := make(chan string, 16)
+	var active atomic.Int32
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, river.WorkFunc(func(ctx context.Context, job *river.Job[dynHoldJobArgs]) error {
+		active.Add(1)
+		defer active.Add(-1)
+		started <- job.Args.Slot
+		mu.Lock()
+		ch := gates[job.Args.Slot]
+		mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+		return nil
+	}))
+	for _, slot := range []string{"s1", "s2", "s3"} {
+		gates[slot] = make(chan struct{})
+	}
+
+	pool, err := pgxpool.New(ctx, riversharedtest.TestDatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	drv := riverpropgxv5.New(pool)
+	schema := riverdbtest.TestSchema(ctx, t, drv, nil)
+	client, err := NewClient(drv, &Config{
+		Config: river.Config{
+			Schema:            schema,
+			Workers:           workers,
+			FetchCooldown:     15 * time.Millisecond,
+			FetchPollInterval: 30 * time.Millisecond,
+			TestOnly:          true,
+		},
+		ProQueues: map[string]QueueConfig{
+			river.QueueDefault: {
+				MaxWorkers:  3,
+				Concurrency: ConcurrencyConfig{LocalLimit: 1},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, ch := range gates {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+		mu.Unlock()
+		_ = client.Stop(context.Background())
+	})
+
+	_, err = client.InsertMany(ctx, []river.InsertManyParams{
+		{Args: dynHoldJobArgs{Tenant: "t1", Slot: "s1"}},
+		{Args: dynHoldJobArgs{Tenant: "t1", Slot: "s2"}},
+		{Args: dynHoldJobArgs{Tenant: "t1", Slot: "s3"}},
+	})
+	require.NoError(t, err)
+
+	// Static LocalLimit=1: only 1 job starts.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first job did not start")
+	}
+	time.Sleep(150 * time.Millisecond)
+	require.EqualValues(t, 1, active.Load())
+
+	// Raise LocalLimit to 2 dynamically via QueueUpdate without stopping producer.
+	_, err = client.QueueUpdate(ctx, river.QueueDefault, &river.QueueUpdateParams{
+		Metadata: []byte(`{"concurrency":{"local_limit":2}}`),
+	})
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second job did not start after raising local_limit override")
+	}
+	time.Sleep(150 * time.Millisecond)
+	require.EqualValues(t, 2, active.Load())
+
+	// Clear override with {} -> reverts to static LocalLimit=1.
+	_, err = client.QueueUpdate(ctx, river.QueueDefault, &river.QueueUpdateParams{
+		Metadata: []byte(`{"concurrency":{}}`),
+	})
+	require.NoError(t, err)
+	waitMatrix(t, func() bool {
+		eff, ok := client.queueStore.effectiveConcurrency(river.QueueDefault)
+		return ok && eff.LocalLimit == 1
+	})
+
+	// Clear override with null keeps static LocalLimit=1.
+	_, err = client.QueueUpdate(ctx, river.QueueDefault, &river.QueueUpdateParams{
+		Metadata: []byte(`{"concurrency":null}`),
+	})
+	require.NoError(t, err)
+	eff, ok := client.queueStore.effectiveConcurrency(river.QueueDefault)
+	require.True(t, ok)
+	require.Equal(t, 1, eff.LocalLimit)
+}
+
+func TestProFeatureMatrix_SequenceKindGroupAndInspectionEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, riversharedtest.TestDatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	drv := riverpropgxv5.New(pool)
+	schema := riverdbtest.TestSchema(ctx, t, drv, nil)
+	client, err := NewClient(drv, &Config{
+		Config: river.Config{Schema: schema, TestOnly: true, PollOnly: true},
+	})
+	require.NoError(t, err)
+
+	// KindGroup + ExcludeKind must fail on insert.
+	_, err = client.Insert(ctx, kindGroupConflictArgs{}, nil)
+	require.ErrorContains(t, err, "KindGroup")
+
+	// Cross-kind serialization via KindGroup, isolated from unrelated KindGroup.
+	resA, err := client.Insert(ctx, kindGroupAArgs{Entity: "e1"}, nil)
+	require.NoError(t, err)
+	resB, err := client.Insert(ctx, kindGroupBArgs{Entity: "e1"}, nil)
+	require.NoError(t, err)
+	resOther, err := client.Insert(ctx, kindGroupOtherArgs{Entity: "e1"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStateAvailable, resA.Job.State)
+	require.Equal(t, rivertype.JobStatePending, resB.Job.State)
+	require.Equal(t, rivertype.JobStateAvailable, resOther.Job.State)
+
+	// Non-sequenced job returns ErrJobNotInSequence.
+	plain, err := client.Insert(ctx, matrixNoopArgs{}, nil)
+	require.NoError(t, err)
+	_, err = client.SequenceJobInspect(ctx, plain.Job.ID)
+	require.ErrorIs(t, err, ErrJobNotInSequence)
+
+	// WaitingOnActive for resB, None for resA.
+	inspA, err := client.SequenceJobInspect(ctx, resA.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, SequencePendingReasonNone, inspA.PendingReason)
+	require.Nil(t, inspA.WaitingOn)
+
+	inspB, err := client.SequenceJobInspect(ctx, resB.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, SequencePendingReasonWaitingOnActive, inspB.PendingReason)
+	require.NotNil(t, inspB.WaitingOn)
+	require.Equal(t, resA.Job.ID, inspB.WaitingOn.ID)
+
+	// Halted sequence: insert 3 jobs, cancel first, check all PendingReasons + Halting + Tx variants.
+	hRes, err := client.InsertMany(ctx, []river.InsertManyParams{
+		{Args: haltedSeqArgs{Key: "h1"}},
+		{Args: haltedSeqArgs{Key: "h1"}},
+		{Args: haltedSeqArgs{Key: "h1"}},
+	})
+	require.NoError(t, err)
+	_, err = client.JobCancel(ctx, hRes[0].Job.ID)
+	require.NoError(t, err)
+
+	// Newly inserted job behind a halted job starts pending.
+	h4, err := client.Insert(ctx, haltedSeqArgs{Key: "h1"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStatePending, h4.Job.State)
+
+	seqKey := metadataStringTest(t, hRes[0].Job.Metadata, metadataKeySequenceKey)
+	seqInsp, err := client.SequenceInspect(ctx, seqKey)
+	require.NoError(t, err)
+	require.NotNil(t, seqInsp.HaltedBy)
+	require.Equal(t, hRes[0].Job.ID, seqInsp.HaltedBy.ID)
+
+	haltInsp, err := client.SequenceJobInspect(ctx, hRes[0].Job.ID)
+	require.NoError(t, err)
+	require.True(t, haltInsp.Halting)
+	require.Equal(t, SequencePendingReasonNone, haltInsp.PendingReason)
+
+	waitHalt, err := client.SequenceJobInspect(ctx, hRes[1].Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, SequencePendingReasonHalted, waitHalt.PendingReason)
+	require.NotNil(t, waitHalt.WaitingOn)
+	require.Equal(t, hRes[0].Job.ID, waitHalt.WaitingOn.ID)
+
+	// Tx variants work cleanly.
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	cnt, err := client.SequenceCountPendingTx(ctx, tx, &SequenceCountPendingParams{Key: seqKey, Max: 10})
+	require.NoError(t, err)
+	require.Equal(t, 3, cnt.Count)
+	require.False(t, cnt.HasMore)
+	listRes, err := client.SequenceJobListTx(ctx, tx, &SequenceJobListParams{Key: seqKey, Max: 2})
+	require.NoError(t, err)
+	require.Len(t, listRes.Jobs, 2)
+	require.True(t, listRes.HasLater)
+	require.False(t, listRes.HasEarlier)
+	require.NoError(t, tx.Commit(ctx))
+
+	// Delete halting job -> SequenceJobInspect reports UpNext -> promote makes hRes[1] available.
+	_, err = client.JobDelete(ctx, hRes[0].Job.ID)
+	require.NoError(t, err)
+	upNext, err := client.SequenceJobInspect(ctx, hRes[1].Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, SequencePendingReasonUpNext, upNext.PendingReason)
+	behindPending, err := client.SequenceJobInspect(ctx, hRes[2].Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, SequencePendingReasonWaitingBehindPending, behindPending.PendingReason)
+	require.NotNil(t, behindPending.WaitingOn)
+	require.Equal(t, hRes[1].Job.ID, behindPending.WaitingOn.ID)
+
+	now := time.Now().UTC()
+	_, err = drv.GetProExecutor().SequencePromote(ctx, &prodriver.SequencePromoteParams{Keys: []string{seqKey}, Now: &now, Schema: schema})
+	require.NoError(t, err)
+	promoted, err := drv.GetExecutor().JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: hRes[1].Job.ID, Schema: schema})
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStateAvailable, promoted.State)
+}
+
+func TestProFeatureMatrix_DeadLetterListAutocompleteDeleteAndHook(t *testing.T) {
+	ctx := context.Background()
+	var hookedIDs []int64
+	pool, err := pgxpool.New(ctx, riversharedtest.TestDatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	drv := riverpropgxv5.New(pool)
+	schema := riverdbtest.TestSchema(ctx, t, drv, nil)
+	client, err := NewClient(drv, &Config{
+		Config: river.Config{
+			Schema:                      schema,
+			TestOnly:                    true,
+			PollOnly:                    true,
+			DiscardedJobRetentionPeriod: time.Hour,
+			Hooks: []rivertype.Hook{
+				HookJobDeadLetterMoveFunc(func(ctx context.Context, job *rivertype.JobRow) error {
+					hookedIDs = append(hookedIDs, job.ID)
+					return nil
+				}),
+			},
+		},
+		DeadLetter: DeadLetterConfig{Enabled: true},
+	})
+	require.NoError(t, err)
+
+	past := time.Now().UTC().Add(-2 * time.Hour)
+	exec := drv.GetExecutor()
+	j1, err := exec.JobInsertFull(ctx, &riverdriver.JobInsertFullParams{
+		CreatedAt: &past, EncodedArgs: []byte(`{}`), FinalizedAt: &past, Kind: "dl_alpha",
+		MaxAttempts: 1, Priority: 1, Metadata: []byte(`{}`), Queue: "q_one",
+		ScheduledAt: &past, Schema: schema, State: rivertype.JobStateDiscarded, Tags: []string{"ops"},
+	})
+	require.NoError(t, err)
+	j2, err := exec.JobInsertFull(ctx, &riverdriver.JobInsertFullParams{
+		CreatedAt: &past, EncodedArgs: []byte(`{}`), FinalizedAt: &past, Kind: "dl_beta",
+		MaxAttempts: 1, Priority: 2, Metadata: []byte(`{}`), Queue: "q_two",
+		ScheduledAt: &past, Schema: schema, State: rivertype.JobStateDiscarded, Tags: []string{"fin"},
+	})
+	require.NoError(t, err)
+
+	// Move discarded -> dead letter triggers HookJobDeadLetterMove.
+	require.NoError(t, client.moveDiscardedToDeadLetterOnce(ctx))
+	require.ElementsMatch(t, []int64{j1.ID, j2.ID}, hookedIDs)
+
+	// Paginate with marshaled/unmarshaled cursor text.
+	page1, err := client.JobDeadLetterList(ctx, &JobDeadLetterListParams{Max: 1})
+	require.NoError(t, err)
+	require.Len(t, page1.Jobs, 1)
+	require.Equal(t, j2.ID, page1.Jobs[0].ID)
+	require.NotNil(t, page1.LastCursor)
+	cursorText, err := page1.LastCursor.MarshalText()
+	require.NoError(t, err)
+	var after JobDeadLetterListCursor
+	require.NoError(t, after.UnmarshalText(cursorText))
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	page2, err := client.JobDeadLetterListTx(ctx, tx, &JobDeadLetterListParams{After: &after, Max: 10})
+	require.NoError(t, err)
+	require.Len(t, page2.Jobs, 1)
+	require.Equal(t, j1.ID, page2.Jobs[0].ID)
+	require.Nil(t, page2.LastCursor)
+
+	autoKinds, err := client.JobDeadLetterAutocompleteTx(ctx, tx, &JobDeadLetterAutocompleteParams{
+		Facet: JobDeadLetterFacetKind, Match: "DL_", Exclude: []string{"dl_beta"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"dl_alpha"}, autoKinds)
+
+	deleted, err := client.JobDeadLetterDeleteTx(ctx, tx, j1.ID)
+	require.NoError(t, err)
+	require.Equal(t, j1.ID, deleted.ID)
+	require.NoError(t, tx.Commit(ctx))
+
+	_, err = client.JobDeadLetterGet(ctx, j1.ID)
+	require.ErrorIs(t, err, rivertype.ErrNotFound)
+}

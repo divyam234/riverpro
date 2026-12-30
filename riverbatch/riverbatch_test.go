@@ -9,7 +9,13 @@ import (
 	"time"
 
 	"github.com/divyam234/riverpro"
+	"github.com/divyam234/riverpro/driver/riverpropgxv5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdbtest"
+	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/stretchr/testify/require"
 )
@@ -172,4 +178,83 @@ func TestBatchResultPreservesPerJobErrors(t *testing.T) {
 	})
 	require.NoError(t, result.ErrorsByID()[1])
 	require.ErrorIs(t, result.ErrorsByID()[2], jobErr)
+}
+
+func TestNormalizeOptsAndDeadlineSelection(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	o, err := normalizeOpts(nil)
+	require.NoError(t, err)
+	require.Equal(t, MaxDelayDefault, o.MaxDelay)
+	require.True(t, o.Deadline.IsZero())
+
+	// Deadline alone does not apply MaxDelayDefault.
+	abs := now.Add(2 * time.Minute)
+	o, err = normalizeOpts(&WorkerOpts{Deadline: abs})
+	require.NoError(t, err)
+	require.Zero(t, o.MaxDelay)
+	require.Equal(t, abs, batchGatheringDeadline(now, o))
+
+	// Earlier Deadline wins over MaxDelay.
+	early := now.Add(10 * time.Second)
+	o, err = normalizeOpts(&WorkerOpts{Deadline: early, MaxDelay: time.Minute})
+	require.NoError(t, err)
+	require.Equal(t, early, batchGatheringDeadline(now, o))
+
+	// Earlier MaxDelay wins over later Deadline.
+	o, err = normalizeOpts(&WorkerOpts{Deadline: now.Add(time.Minute), MaxDelay: 10 * time.Second})
+	require.NoError(t, err)
+	require.Equal(t, now.Add(10*time.Second), batchGatheringDeadline(now, o))
+
+	// Past deadline stays in the past.
+	past := now.Add(-time.Second)
+	o, err = normalizeOpts(&WorkerOpts{Deadline: past, MaxDelay: time.Minute})
+	require.NoError(t, err)
+	require.Equal(t, past, batchGatheringDeadline(now, o))
+}
+
+func TestWorkExpiredDeadlineGathersImmediately(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, riversharedtest.TestDatabaseURL())
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	drv := riverpropgxv5.New(pool)
+	schema := riverdbtest.TestSchema(ctx, t, drv, nil)
+	client, err := riverpro.NewClient(drv, &riverpro.Config{
+		Config: river.Config{Schema: schema, TestOnly: true, PollOnly: true},
+	})
+	require.NoError(t, err)
+
+	_, err = client.InsertMany(ctx, []river.InsertManyParams{
+		{Args: batchTestArgs{Value: 1}},
+		{Args: batchTestArgs{Value: 2}},
+		{Args: batchTestArgs{Value: 3}},
+	})
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	fetched, err := drv.GetExecutor().JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+		ClientID: "batch-leader", MaxAttemptedBy: 5, MaxToLock: 1, Now: &now, Queue: river.QueueDefault, Schema: schema,
+	})
+	require.NoError(t, err)
+	require.Len(t, fetched.Jobs, 1)
+	leader := &river.Job[batchTestArgs]{JobRow: fetched.Jobs[0], Args: batchTestArgs{Value: 1}}
+
+	w := &batchTestWorker{}
+	workCtx := riverpro.ContextWithClient[pgx.Tx](ctx, client)
+	start := time.Now()
+	err = Work[batchTestArgs, pgx.Tx](workCtx, w, leader, &WorkerOpts{
+		MaxCount:     10,
+		MaxDelay:     10 * time.Second,
+		PollInterval: 5 * time.Second,
+		Deadline:     time.Now().Add(-time.Second),
+	})
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, &MultiError{})
+	require.True(t, w.called)
+	require.Len(t, w.seen, 3, "expired deadline must still gather already-available peers")
+	require.Less(t, elapsed, time.Second, "expired deadline must not wait for MaxDelay")
 }

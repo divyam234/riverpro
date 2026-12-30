@@ -32,6 +32,7 @@ type ManyWorker[T JobArgsWithBatchOpts] interface {
 }
 
 type WorkerOpts struct {
+	Deadline     time.Time
 	MaxCount     int
 	MaxDelay     time.Duration
 	PollInterval time.Duration
@@ -67,7 +68,7 @@ func Work[T JobArgsWithBatchOpts, TTx any](ctx context.Context, mw ManyWorker[T]
 	client, clientErr := riverpro.ClientFromContextSafely[TTx](ctx)
 	batchKey := metadataString(job.Metadata, "riverpro_batch_key")
 	if clientErr == nil && client != nil && client.ProExecutor() != nil && batchKey != "" && o.MaxCount > 1 {
-		deadline := time.Now().Add(o.MaxDelay)
+		deadline := batchGatheringDeadline(time.Now(), o)
 		for len(jobs) < o.MaxCount {
 			rows, fetchErr := client.ProExecutor().JobGetAvailableForBatch(ctx, &prodriver.JobGetAvailableForBatchParams{
 				AttemptedBy:      attemptedBy(job),
@@ -93,8 +94,11 @@ func Work[T JobArgsWithBatchOpts, TTx any](ctx context.Context, mw ManyWorker[T]
 			}
 
 			wait := o.PollInterval
-			if remaining := time.Until(deadline); wait > remaining {
+			if remaining := time.Until(deadline); wait <= 0 || wait > remaining {
 				wait = remaining
+			}
+			if wait <= 0 {
+				continue
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -141,8 +145,23 @@ func WorkFuncSafely[T JobArgsWithBatchOpts, TTx any](f func(context.Context, []*
 	return &worker[T, TTx]{many: funcManyWorker[T](f), opts: o}, nil
 }
 
+func batchGatheringDeadline(now time.Time, opts WorkerOpts) time.Time {
+	switch {
+	case opts.MaxDelay > 0 && !opts.Deadline.IsZero():
+		delayDeadline := now.Add(opts.MaxDelay)
+		if opts.Deadline.Before(delayDeadline) {
+			return opts.Deadline
+		}
+		return delayDeadline
+	case !opts.Deadline.IsZero():
+		return opts.Deadline
+	default:
+		return now.Add(opts.MaxDelay)
+	}
+}
+
 func normalizeOpts(opts *WorkerOpts) (WorkerOpts, error) {
-	o := WorkerOpts{MaxCount: MaxCountDefault, MaxDelay: MaxDelayDefault, PollInterval: PollIntervalDefault}
+	o := WorkerOpts{MaxCount: MaxCountDefault, PollInterval: PollIntervalDefault}
 	if opts != nil {
 		if opts.MaxCount != 0 {
 			o.MaxCount = opts.MaxCount
@@ -153,6 +172,10 @@ func normalizeOpts(opts *WorkerOpts) (WorkerOpts, error) {
 		if opts.PollInterval != 0 {
 			o.PollInterval = opts.PollInterval
 		}
+		o.Deadline = opts.Deadline
+	}
+	if o.MaxDelay == 0 && o.Deadline.IsZero() {
+		o.MaxDelay = MaxDelayDefault
 	}
 	if o.MaxCount <= 0 || o.MaxCount >= math.MaxInt32 {
 		return o, errors.New("riverbatch: MaxCount must be > 0 and < math.MaxInt32")

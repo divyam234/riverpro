@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	prodriver "github.com/divyam234/riverpro/driver"
@@ -33,6 +34,7 @@ type SequenceOpts struct {
 	ContinueOnCancelled bool
 	ContinueOnDiscarded bool
 	ExcludeKind         bool
+	KindGroup           string
 }
 type JobArgsWithSequenceOpts interface {
 	river.JobArgs
@@ -134,13 +136,13 @@ type DurablePeriodicJobsConfig struct {
 	StartStaggerThreshold int
 }
 type ConcurrencyConfig struct {
-	GlobalLimit int
-	LocalLimit  int
-	Partition   PartitionConfig
+	GlobalLimit int             `json:"global_limit,omitempty"`
+	LocalLimit  int             `json:"local_limit,omitempty"`
+	Partition   PartitionConfig `json:"partition,omitempty"`
 }
 type PartitionConfig struct {
-	ByArgs []string
-	ByKind bool
+	ByArgs []string `json:"by_args,omitempty"`
+	ByKind bool     `json:"by_kind,omitempty"`
 }
 type QueueEphemeralConfig struct{ Enabled bool }
 type QueueConfig struct {
@@ -170,6 +172,7 @@ type Client[TTx any] struct {
 	*river.Client[TTx]
 	proDriver                 prodriver.ProDriver[TTx]
 	config                    *Config
+	queueStore                *queueStateStore
 	queues                    *QueueBundle
 	deadLetterRetentionPeriod time.Duration
 }
@@ -184,6 +187,9 @@ func NewClient[TTx any](driver prodriver.ProDriver[TTx], config *Config) (*Clien
 		return nil, errors.New("riverpro: nil driver")
 	}
 	config = cloneConfig(config.WithDefaults())
+	if config.DeadLetter.Enabled && config.DiscardedJobRetentionPeriod < 0 {
+		panic("riverpro: DeadLetter cannot be enabled when DiscardedJobRetentionPeriod is negative")
+	}
 	if err := normalizeProQueues(config); err != nil {
 		return nil, err
 	}
@@ -194,14 +200,22 @@ func NewClient[TTx any](driver prodriver.ProDriver[TTx], config *Config) (*Clien
 	if config.DeadLetter.Enabled {
 		config.DiscardedJobRetentionPeriod = -1
 	}
-	pilot := newProPilot(driver, config)
+	queueStore := newQueueStateStore(config)
+	pilot := newProPilot(driver, config, queueStore)
 	driver.ProConfigInit(pilot)
 	config.Hooks = append(config.Hooks, &workflowRuntimeHook[TTx]{proDriver: driver, schema: config.Schema, interval: config.WorkflowEvaluatorBatchSize})
 	c, err := river.NewClient(driver, &config.Config)
 	if err != nil {
 		return nil, err
 	}
-	return &Client[TTx]{Client: c, proDriver: driver, config: config, queues: &QueueBundle{QueueBundle: c.Queues(), proQueues: config.ProQueues}, deadLetterRetentionPeriod: deadLetterRetentionPeriod}, nil
+	return &Client[TTx]{
+		Client:                    c,
+		proDriver:                 driver,
+		config:                    config,
+		queueStore:                queueStore,
+		queues:                    &QueueBundle{QueueBundle: c.Queues(), store: queueStore},
+		deadLetterRetentionPeriod: deadLetterRetentionPeriod,
+	}, nil
 }
 
 // JobRetryMany makes all matching jobs immediately available for retry in one database operation.
@@ -237,7 +251,65 @@ func cloneConfig(config *Config) *Config {
 			clone.Queues[name] = queue
 		}
 	}
+	if config.ProQueues != nil {
+		clone.ProQueues = make(map[string]QueueConfig, len(config.ProQueues))
+		for name, queue := range config.ProQueues {
+			clone.ProQueues[name] = cloneQueueConfig(queue)
+		}
+	}
+	if config.Hooks != nil {
+		clone.Hooks = append([]rivertype.Hook(nil), config.Hooks...)
+	}
 	return &clone
+}
+
+func cloneQueueConfig(cfg QueueConfig) QueueConfig {
+	c := cfg
+	if cfg.Concurrency.Partition.ByArgs != nil {
+		c.Concurrency.Partition.ByArgs = append([]string(nil), cfg.Concurrency.Partition.ByArgs...)
+	}
+	return c
+}
+
+func cloneConcurrencyConfig(cfg *ConcurrencyConfig) *ConcurrencyConfig {
+	if cfg == nil {
+		return nil
+	}
+	c := *cfg
+	if cfg.Partition.ByArgs != nil {
+		c.Partition.ByArgs = append([]string(nil), cfg.Partition.ByArgs...)
+	}
+	return &c
+}
+
+func validateConcurrencyConfig(name string, cfg ConcurrencyConfig) error {
+	if cfg.GlobalLimit < 0 {
+		return fmt.Errorf("riverpro: queue %q GlobalLimit must be non-negative", name)
+	}
+	if cfg.LocalLimit < 0 {
+		return fmt.Errorf("riverpro: queue %q LocalLimit must be non-negative", name)
+	}
+	seenArgs := make(map[string]struct{}, len(cfg.Partition.ByArgs))
+	for _, arg := range cfg.Partition.ByArgs {
+		if arg == "" {
+			return fmt.Errorf("riverpro: queue %q partition argument name must not be empty", name)
+		}
+		if _, err := prodriver.ParsePartitionArgPath(arg); err != nil {
+			return fmt.Errorf("riverpro: queue %q invalid partition argument %q: %w", name, arg, err)
+		}
+		if _, exists := seenArgs[arg]; exists {
+			return fmt.Errorf("riverpro: queue %q partition argument %q is duplicated", name, arg)
+		}
+		seenArgs[arg] = struct{}{}
+	}
+	return nil
+}
+
+func validateProQueueConfig(name string, cfg QueueConfig) error {
+	if name == "" {
+		return errors.New("riverpro: ProQueues contains an empty queue name")
+	}
+	return validateConcurrencyConfig(name, cfg.Concurrency)
 }
 
 func normalizeProQueues(config *Config) error {
@@ -245,24 +317,8 @@ func normalizeProQueues(config *Config) error {
 		return nil
 	}
 	for name, proQueue := range config.ProQueues {
-		if name == "" {
-			return errors.New("riverpro: ProQueues contains an empty queue name")
-		}
-		if proQueue.Concurrency.GlobalLimit < 0 {
-			return fmt.Errorf("riverpro: queue %q GlobalLimit must be non-negative", name)
-		}
-		if proQueue.Concurrency.LocalLimit < 0 {
-			return fmt.Errorf("riverpro: queue %q LocalLimit must be non-negative", name)
-		}
-		seenArgs := make(map[string]struct{}, len(proQueue.Concurrency.Partition.ByArgs))
-		for _, arg := range proQueue.Concurrency.Partition.ByArgs {
-			if arg == "" {
-				return fmt.Errorf("riverpro: queue %q partition argument name must not be empty", name)
-			}
-			if _, exists := seenArgs[arg]; exists {
-				return fmt.Errorf("riverpro: queue %q partition argument %q is duplicated", name, arg)
-			}
-			seenArgs[arg] = struct{}{}
+		if err := validateProQueueConfig(name, proQueue); err != nil {
+			return err
 		}
 		if config.Workers != nil {
 			if config.Queues == nil {
@@ -276,6 +332,186 @@ func normalizeProQueues(config *Config) error {
 		}
 	}
 	return nil
+}
+
+type queueStateEntry struct {
+	proQueue      QueueConfig
+	hasPro        bool
+	standardQueue river.QueueConfig
+	hasStandard   bool
+	maxWorkers    int
+	hasMaxWorkers bool
+	override      *ConcurrencyConfig
+	hasOverride   bool
+}
+
+type queueStateStore struct {
+	mu             sync.RWMutex
+	proQueues      map[string]QueueConfig
+	standardQueues map[string]river.QueueConfig
+	maxWorkers     map[string]int
+	overrides      map[string]*ConcurrencyConfig
+}
+
+func newQueueStateStore(config *Config) *queueStateStore {
+	s := &queueStateStore{
+		proQueues:      map[string]QueueConfig{},
+		standardQueues: map[string]river.QueueConfig{},
+		maxWorkers:     map[string]int{},
+		overrides:      map[string]*ConcurrencyConfig{},
+	}
+	if config == nil {
+		return s
+	}
+	for name, qc := range config.Queues {
+		s.standardQueues[name] = qc
+		s.maxWorkers[name] = qc.MaxWorkers
+	}
+	for name, qc := range config.ProQueues {
+		s.proQueues[name] = cloneQueueConfig(qc)
+		if qc.MaxWorkers > 0 {
+			s.maxWorkers[name] = qc.MaxWorkers
+		}
+	}
+	return s
+}
+
+func (s *queueStateStore) normalizeName(name string) string {
+	if name == "" {
+		return river.QueueDefault
+	}
+	return name
+}
+
+func (s *queueStateStore) proQueue(name string) (QueueConfig, bool) {
+	if s == nil {
+		return QueueConfig{}, false
+	}
+	name = s.normalizeName(name)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	qc, ok := s.proQueues[name]
+	if !ok {
+		return QueueConfig{}, false
+	}
+	return cloneQueueConfig(qc), true
+}
+
+func (s *queueStateStore) effectiveConcurrency(name string) (ConcurrencyConfig, bool) {
+	if s == nil {
+		return ConcurrencyConfig{}, false
+	}
+	name = s.normalizeName(name)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if ov, ok := s.overrides[name]; ok && ov != nil {
+		return *cloneConcurrencyConfig(ov), true
+	}
+	if qc, ok := s.proQueues[name]; ok {
+		return *cloneConcurrencyConfig(&qc.Concurrency), true
+	}
+	return ConcurrencyConfig{}, false
+}
+
+func (s *queueStateStore) setConcurrencyOverride(name string, override *ConcurrencyConfig) {
+	if s == nil {
+		return
+	}
+	name = s.normalizeName(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if override == nil {
+		delete(s.overrides, name)
+		return
+	}
+	s.overrides[name] = cloneConcurrencyConfig(override)
+}
+
+func (s *queueStateStore) maxWorkersFor(name string) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	name = s.normalizeName(name)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	mw, ok := s.maxWorkers[name]
+	return mw, ok
+}
+
+func (s *queueStateStore) snapshotProQueues() map[string]QueueConfig {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.proQueues) == 0 {
+		return nil
+	}
+	out := make(map[string]QueueConfig, len(s.proQueues))
+	for name, qc := range s.proQueues {
+		out[name] = cloneQueueConfig(qc)
+	}
+	return out
+}
+
+func (s *queueStateStore) snapshotEntry(name string) queueStateEntry {
+	name = s.normalizeName(name)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var e queueStateEntry
+	if qc, ok := s.proQueues[name]; ok {
+		e.proQueue = cloneQueueConfig(qc)
+		e.hasPro = true
+	}
+	if qc, ok := s.standardQueues[name]; ok {
+		e.standardQueue = qc
+		e.hasStandard = true
+	}
+	if mw, ok := s.maxWorkers[name]; ok {
+		e.maxWorkers = mw
+		e.hasMaxWorkers = true
+	}
+	if ov, ok := s.overrides[name]; ok {
+		e.override = cloneConcurrencyConfig(ov)
+		e.hasOverride = true
+	}
+	return e
+}
+
+func (s *queueStateStore) restoreEntry(name string, e queueStateEntry) {
+	name = s.normalizeName(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.hasPro {
+		s.proQueues[name] = cloneQueueConfig(e.proQueue)
+	} else {
+		delete(s.proQueues, name)
+	}
+	if e.hasStandard {
+		s.standardQueues[name] = e.standardQueue
+	} else {
+		delete(s.standardQueues, name)
+	}
+	if e.hasMaxWorkers {
+		s.maxWorkers[name] = e.maxWorkers
+	} else {
+		delete(s.maxWorkers, name)
+	}
+	if e.hasOverride {
+		s.overrides[name] = cloneConcurrencyConfig(e.override)
+	} else {
+		delete(s.overrides, name)
+	}
+}
+
+func (s *queueStateStore) deleteEntry(name string) {
+	name = s.normalizeName(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.proQueues, name)
+	delete(s.standardQueues, name)
+	delete(s.maxWorkers, name)
+	delete(s.overrides, name)
 }
 
 type clientContextKey struct{}
@@ -384,7 +620,7 @@ func (c *Client[TTx]) sequenceSupervisorLogger() *slog.Logger {
 }
 
 func (c *Client[TTx]) queueRetentionCleanerLoop(ctx context.Context) {
-	if c == nil || c.proDriver == nil || c.config == nil || len(c.config.ProQueues) == 0 {
+	if c == nil || c.proDriver == nil || c.config == nil {
 		return
 	}
 	interval := time.Second
@@ -404,9 +640,18 @@ func (c *Client[TTx]) cleanProQueuesOnce(ctx context.Context) error {
 	if c == nil || c.proDriver == nil || c.config == nil {
 		return nil
 	}
+	var queues map[string]QueueConfig
+	if c.queueStore != nil {
+		queues = c.queueStore.snapshotProQueues()
+	} else {
+		queues = c.config.ProQueues
+	}
+	if len(queues) == 0 {
+		return nil
+	}
 	exec := c.proDriver.GetProExecutor()
 	now := time.Now()
-	for queue, qc := range c.config.ProQueues {
+	for queue, qc := range queues {
 		params := &prodriver.JobDeleteNonWorkflowBeforeParams{Max: 10_000, QueuesIncluded: []string{queue}, Schema: c.config.Schema}
 		if qc.CancelledJobRetentionPeriod > 0 {
 			params.CancelledDoDelete = true
@@ -449,12 +694,25 @@ func (c *Client[TTx]) moveDiscardedToDeadLetterOnce(ctx context.Context) error {
 	if c == nil || c.proDriver == nil || c.config == nil || !c.config.DeadLetter.Enabled || c.deadLetterRetentionPeriod < 0 {
 		return nil
 	}
-	_, err := c.proDriver.GetProExecutor().JobDeadLetterMoveDiscarded(ctx, &prodriver.JobDeadLetterMoveDiscardedParams{
+	moved, err := c.proDriver.GetProExecutor().JobDeadLetterMoveDiscarded(ctx, &prodriver.JobDeadLetterMoveDiscardedParams{
 		DiscardedFinalizedAtHorizon: time.Now().Add(-c.deadLetterRetentionPeriod),
 		Max:                         10_000,
 		Schema:                      c.config.Schema,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	var hookErr error
+	for _, job := range moved {
+		for _, hook := range c.config.Hooks {
+			if dlHook, ok := hook.(HookJobDeadLetterMove); ok && dlHook != nil {
+				if err := dlHook.JobDeadLetterMove(ctx, job); err != nil {
+					hookErr = errors.Join(hookErr, err)
+				}
+			}
+		}
+	}
+	return hookErr
 }
 
 func (c *Client[TTx]) workflowRetentionCleanerLoop(ctx context.Context) {
@@ -1031,24 +1289,161 @@ func anySignal(signalsByKey map[string][]*prodriver.WorkflowSignal) bool {
 
 type QueueBundle struct {
 	*river.QueueBundle
-	proQueues map[string]QueueConfig
+	opMu  sync.Mutex
+	store *queueStateStore
 }
 
-func (qb *QueueBundle) AddPro(name string, config QueueConfig) error {
+func (qb *QueueBundle) ensureStore() *queueStateStore {
+	if qb.store == nil {
+		qb.store = newQueueStateStore(nil)
+	}
+	return qb.store
+}
+
+// Add adds a standard River queue and records its MaxWorkers in River Pro state
+// so ProducerInit persists the configured worker count.
+func (qb *QueueBundle) Add(name string, config river.QueueConfig) error {
 	if qb == nil {
 		return errors.New("riverpro: nil QueueBundle")
-	}
-	if qb.proQueues == nil {
-		qb.proQueues = map[string]QueueConfig{}
 	}
 	if name == "" {
 		return errors.New("riverpro: queue name is empty")
 	}
-	qb.proQueues[name] = config
+	qb.opMu.Lock()
+	defer qb.opMu.Unlock()
+
+	store := qb.ensureStore()
+	prev := store.snapshotEntry(name)
+	store.mu.Lock()
+	store.standardQueues[name] = config
+	store.maxWorkers[name] = config.MaxWorkers
+	store.mu.Unlock()
+
 	if qb.QueueBundle == nil {
 		return nil
 	}
-	return qb.QueueBundle.Add(name, river.QueueConfig{FetchCooldown: config.FetchCooldown, FetchPollInterval: config.FetchPollInterval, MaxWorkers: config.MaxWorkers})
+	if err := qb.QueueBundle.Add(name, config); err != nil {
+		store.restoreEntry(name, prev)
+		return err
+	}
+	return nil
+}
+
+// AddPro validates and adds a Pro queue with concurrency, ephemeral, or
+// retention configuration. If adding the underlying River queue fails, prior
+// queue state is restored.
+func (qb *QueueBundle) AddPro(name string, config QueueConfig) error {
+	if qb == nil {
+		return errors.New("riverpro: nil QueueBundle")
+	}
+	if err := validateProQueueConfig(name, config); err != nil {
+		return err
+	}
+	qb.opMu.Lock()
+	defer qb.opMu.Unlock()
+
+	store := qb.ensureStore()
+	prev := store.snapshotEntry(name)
+	store.mu.Lock()
+	store.proQueues[name] = cloneQueueConfig(config)
+	store.maxWorkers[name] = config.MaxWorkers
+	store.mu.Unlock()
+
+	if qb.QueueBundle == nil {
+		return nil
+	}
+	riverCfg := river.QueueConfig{
+		FetchCooldown:     config.FetchCooldown,
+		FetchPollInterval: config.FetchPollInterval,
+		MaxWorkers:        config.MaxWorkers,
+	}
+	if err := qb.QueueBundle.Add(name, riverCfg); err != nil {
+		store.restoreEntry(name, prev)
+		return err
+	}
+	return nil
+}
+
+// Remove stops and removes the named queue, draining in-flight jobs before
+// cleaning up River Pro queue state.
+func (qb *QueueBundle) Remove(ctx context.Context, name string) error {
+	if qb == nil {
+		return errors.New("riverpro: nil QueueBundle")
+	}
+	qb.opMu.Lock()
+	defer qb.opMu.Unlock()
+
+	if qb.QueueBundle != nil {
+		if err := qb.QueueBundle.Remove(ctx, name); err != nil {
+			return err
+		}
+	}
+	if qb.store != nil {
+		qb.store.deleteEntry(name)
+	}
+	return nil
+}
+
+// Resize drains and restarts an existing queue with a new MaxWorkers value,
+// preserving any Pro queue configuration and active runtime concurrency
+// override.
+func (qb *QueueBundle) Resize(ctx context.Context, name string, maxWorkers int) error {
+	if qb == nil {
+		return errors.New("riverpro: nil QueueBundle")
+	}
+	if name == "" {
+		return errors.New("riverpro: queue name is empty")
+	}
+	if maxWorkers < 1 || maxWorkers > 10000 {
+		return fmt.Errorf("riverpro: MaxWorkers must be between 1 and 10000, got %d", maxWorkers)
+	}
+	qb.opMu.Lock()
+	defer qb.opMu.Unlock()
+
+	store := qb.ensureStore()
+	prev := store.snapshotEntry(name)
+	if !prev.hasPro && !prev.hasStandard {
+		return &river.QueueNotFoundError{Name: name}
+	}
+	if qb.QueueBundle != nil {
+		if err := qb.QueueBundle.Remove(ctx, name); err != nil {
+			return err
+		}
+	}
+
+	next := prev
+	next.maxWorkers = maxWorkers
+	next.hasMaxWorkers = true
+	var riverCfg river.QueueConfig
+	if prev.hasPro {
+		proCfg := cloneQueueConfig(prev.proQueue)
+		proCfg.MaxWorkers = maxWorkers
+		next.proQueue = proCfg
+		next.hasPro = true
+		riverCfg = river.QueueConfig{
+			FetchCooldown:     proCfg.FetchCooldown,
+			FetchPollInterval: proCfg.FetchPollInterval,
+			MaxWorkers:        maxWorkers,
+		}
+	} else {
+		stdCfg := prev.standardQueue
+		stdCfg.MaxWorkers = maxWorkers
+		next.standardQueue = stdCfg
+		next.hasStandard = true
+		riverCfg = stdCfg
+	}
+	if prev.hasStandard {
+		next.standardQueue.MaxWorkers = maxWorkers
+	}
+	store.restoreEntry(name, next)
+
+	if qb.QueueBundle != nil {
+		if err := qb.QueueBundle.Add(name, riverCfg); err != nil {
+			store.deleteEntry(name)
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Client[TTx]) InsertMany(ctx context.Context, params []river.InsertManyParams) ([]*rivertype.JobInsertResult, error) {
