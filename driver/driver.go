@@ -2362,6 +2362,9 @@ func jobConcurrencyPartitionKeySQL(alias string, byKind bool, byArgs []string) (
 }
 
 func jobRowJSONObjectSQL(alias string) string {
+	// unique_states is bit(8), which PostgreSQL otherwise serializes as a JSON
+	// string. JobRow expects a sorted state array instead. Available is the
+	// least-significant bit (get_bit offset 7); scheduled is offset 0.
 	return fmt.Sprintf(`json_build_object(
 		'ID', %[1]s.id,
 		'Attempt', %[1]s.attempt,
@@ -2380,7 +2383,7 @@ func jobRowJSONObjectSQL(alias string) string {
 		'State', %[1]s.state,
 		'Tags', %[1]s.tags,
 		'UniqueKey', encode(coalesce(%[1]s.unique_key, ''::bytea), 'base64'),
-		'UniqueStates', %[1]s.unique_states
+		'UniqueStates', (SELECT json_agg(t.s ORDER BY t.s) FROM unnest(ARRAY['available','cancelled','completed','discarded','pending','retryable','running','scheduled']) WITH ORDINALITY AS t(s, i) WHERE %[1]s.unique_states IS NOT NULL AND get_bit(%[1]s.unique_states, 8 - t.i::int) = 1)
 	)`, alias)
 }
 
@@ -2526,7 +2529,7 @@ func (e *Executor) JobDeadLetterDeleteByID(ctx context.Context, params *JobDeadL
 			'FinalizedAt', finalized_at, 'Kind', kind, 'MaxAttempts', max_attempts,
 			'Metadata', encode(convert_to(metadata::text, 'UTF8'), 'base64'), 'Priority', priority, 'Queue', queue,
 			'ScheduledAt', scheduled_at, 'State', state, 'Tags', tags,
-			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', unique_states
+			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', (SELECT json_agg(t.s ORDER BY t.s) FROM unnest(ARRAY['available','cancelled','completed','discarded','pending','retryable','running','scheduled']) WITH ORDINALITY AS t(s, i) WHERE unique_states IS NOT NULL AND get_bit(unique_states, 8 - t.i::int) = 1)
 		)
 	`, qt(schema, "river_job_dead_letter")), params.ID)
 	if err != nil {
@@ -2550,7 +2553,7 @@ func (e *Executor) JobDeadLetterGetAll(ctx context.Context, params *JobDeadLette
 			'FinalizedAt', finalized_at, 'Kind', kind, 'MaxAttempts', max_attempts,
 			'Metadata', encode(convert_to(metadata::text, 'UTF8'), 'base64'), 'Priority', priority, 'Queue', queue,
 			'ScheduledAt', scheduled_at, 'State', state, 'Tags', tags,
-			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', unique_states
+			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', (SELECT json_agg(t.s ORDER BY t.s) FROM unnest(ARRAY['available','cancelled','completed','discarded','pending','retryable','running','scheduled']) WITH ORDINALITY AS t(s, i) WHERE unique_states IS NOT NULL AND get_bit(unique_states, 8 - t.i::int) = 1)
 		) ORDER BY finalized_at DESC NULLS LAST, id DESC), '[]'::json)
 		FROM (SELECT * FROM %s ORDER BY finalized_at DESC NULLS LAST, id DESC LIMIT $1) dl
 	`, qt(schema, "river_job_dead_letter")), max)
@@ -2570,7 +2573,7 @@ func (e *Executor) JobDeadLetterGetByID(ctx context.Context, params *JobDeadLett
 			'FinalizedAt', finalized_at, 'Kind', kind, 'MaxAttempts', max_attempts,
 			'Metadata', encode(convert_to(metadata::text, 'UTF8'), 'base64'), 'Priority', priority, 'Queue', queue,
 			'ScheduledAt', scheduled_at, 'State', state, 'Tags', tags,
-			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', unique_states
+			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', (SELECT json_agg(t.s ORDER BY t.s) FROM unnest(ARRAY['available','cancelled','completed','discarded','pending','retryable','running','scheduled']) WITH ORDINALITY AS t(s, i) WHERE unique_states IS NOT NULL AND get_bit(unique_states, 8 - t.i::int) = 1)
 		)
 		FROM %s WHERE id = $1
 	`, qt(schema, "river_job_dead_letter")), params.ID)
@@ -2636,7 +2639,7 @@ func (e *Executor) JobDeadLetterMoveDiscarded(ctx context.Context, params *JobDe
 			'FinalizedAt', finalized_at, 'Kind', kind, 'MaxAttempts', max_attempts,
 			'Metadata', encode(convert_to(metadata::text, 'UTF8'), 'base64'), 'Priority', priority, 'Queue', queue,
 			'ScheduledAt', scheduled_at, 'State', state, 'Tags', tags,
-			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', unique_states
+			'UniqueKey', encode(coalesce(unique_key, ''::bytea), 'base64'), 'UniqueStates', (SELECT json_agg(t.s ORDER BY t.s) FROM unnest(ARRAY['available','cancelled','completed','discarded','pending','retryable','running','scheduled']) WITH ORDINALITY AS t(s, i) WHERE unique_states IS NOT NULL AND get_bit(unique_states, 8 - t.i::int) = 1)
 		) ORDER BY finalized_at ASC, id ASC), '[]'::json)
 		FROM inserted
 	`, qt(schema, "river_job"), qt(schema, "river_job_state"), qt(schema, "river_job"), qt(schema, "river_job_dead_letter")), params.DiscardedFinalizedAtHorizon, params.Max)

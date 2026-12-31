@@ -807,6 +807,36 @@ func exerciseDeadLetter[TTx any](ctx context.Context, t *testing.T,
 	executorWithTx func(ctx context.Context, t *testing.T) (driver.ProExecutor, driver.ProDriver[TTx]),
 ) {
 	t.Helper()
+	t.Run("DeadLetterUniqueStatesRoundTrip", func(t *testing.T) {
+		t.Parallel()
+		exec, schema := execSchema(ctx, t, executorWithTx)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		job := insertJob(ctx, t, exec, schema, "dead-unique", rivertype.JobStateDiscarded, []byte(`{}`), []byte(`{}`), &now)
+		require.NoError(t, exec.Exec(ctx, fmt.Sprintf(`UPDATE %s SET unique_states = B'11110101' WHERE id = $1`, qname(schema, "river_job")), job.ID))
+		want := []rivertype.JobState{
+			rivertype.JobStateAvailable, rivertype.JobStateCompleted,
+			rivertype.JobStatePending, rivertype.JobStateRetryable,
+			rivertype.JobStateRunning, rivertype.JobStateScheduled,
+		}
+
+		moved, err := exec.JobDeadLetterMoveDiscarded(ctx, &driver.JobDeadLetterMoveDiscardedParams{
+			DiscardedFinalizedAtHorizon: now.Add(time.Second), Max: 10, Schema: schema,
+		})
+		require.NoError(t, err)
+		require.Len(t, moved, 1)
+		require.Equal(t, want, moved[0].UniqueStates)
+		got, err := exec.JobDeadLetterGetByID(ctx, &driver.JobDeadLetterGetByIDParams{ID: job.ID, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, want, got.UniqueStates)
+		all, err := exec.JobDeadLetterGetAll(ctx, &driver.JobDeadLetterGetAllParams{Schema: schema})
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		require.Equal(t, want, all[0].UniqueStates)
+		deleted, err := exec.JobDeadLetterDeleteByID(ctx, &driver.JobDeadLetterDeleteByIDParams{ID: job.ID, Schema: schema})
+		require.NoError(t, err)
+		require.Equal(t, want, deleted.UniqueStates)
+	})
+
 	t.Run("DeadLetter", func(t *testing.T) {
 		t.Parallel()
 		exec, schema := execSchema(ctx, t, executorWithTx)
@@ -1149,6 +1179,54 @@ func exerciseConcurrencyLimits[TTx any](ctx context.Context, t *testing.T,
 		jobs, err := exec.JobGetAvailableLimited(ctx, params)
 		require.NoError(t, err)
 		return jobs
+	}
+
+	for _, mode := range []string{"Local", "Global", "Unlimited"} {
+		t.Run("ConcurrencyUniqueStatesRoundTrip"+mode, func(t *testing.T) {
+			t.Parallel()
+			exec, schema := execSchema(ctx, t, executorWithTx)
+			states := []rivertype.JobState{
+				rivertype.JobStateAvailable, rivertype.JobStateCancelled,
+				rivertype.JobStateCompleted, rivertype.JobStateDiscarded,
+				rivertype.JobStatePending, rivertype.JobStateRetryable,
+				rivertype.JobStateRunning, rivertype.JobStateScheduled,
+			}
+			wantByID := make(map[int64][]rivertype.JobState)
+			// Cover every bit combination, including zero, separately from NULL.
+			for mask := 0; mask < 256; mask++ {
+				job := insertJob(ctx, t, exec, schema, "preview-unique", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{}`), nil)
+				require.NoError(t, exec.Exec(ctx, fmt.Sprintf(`UPDATE %s SET unique_states = $1::bit(8) WHERE id = $2`, qname(schema, "river_job")), fmt.Sprintf("%08b", mask), job.ID))
+				var want []rivertype.JobState
+				for bit, state := range states {
+					if mask&(1<<bit) != 0 {
+						want = append(want, state)
+					}
+				}
+				wantByID[job.ID] = want
+			}
+			nullJob := insertJob(ctx, t, exec, schema, "preview-null", rivertype.JobStateAvailable, []byte(`{}`), []byte(`{}`), nil)
+			wantByID[nullJob.ID] = nil
+			params := &driver.JobGetAvailableLimitedParams{
+				JobGetAvailableParams: &riverdriver.JobGetAvailableParams{MaxToLock: 300},
+			}
+			switch mode {
+			case "Local":
+				params.LocalLimit = 300
+			case "Global":
+				params.GlobalLimit = 300
+			}
+			jobs := fetch(ctx, t, exec, schema, "preview-client", params)
+			require.Len(t, jobs, len(wantByID))
+			for _, job := range jobs {
+				want, ok := wantByID[job.ID]
+				require.True(t, ok)
+				require.Equal(t, want, job.UniqueStates, "job %d", job.ID)
+				require.Equal(t, rivertype.JobStateRunning, job.State)
+				require.Equal(t, 1, job.Attempt)
+				delete(wantByID, job.ID)
+			}
+			require.Empty(t, wantByID)
+		})
 	}
 
 	t.Run("ConcurrencyGlobalUnpartitionedCountsAlreadyRunning", func(t *testing.T) {
